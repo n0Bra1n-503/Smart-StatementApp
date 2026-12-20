@@ -1,5 +1,34 @@
 part of 'main.dart';
 
+Future<void> exportDiagnosticFile(
+  BuildContext context, {String? statementId, required bool includeCrops}
+) async {
+  final filename = await local.invokeMethod<String>('exportDiagnostics', {
+    if (statementId != null) 'id': statementId,
+    'includeCrops': includeCrops,
+  });
+  if (filename == null) throw StateError('Diagnostics export returned no file');
+  if (!context.mounted) return;
+  await showDialog<void>(
+    context: context,
+    builder: (dialog) => AlertDialog(
+      title: const Text('Diagnostics ZIP saved'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Find it in Files → On My iPhone → Smart Statement → Diagnostics.'),
+          const SizedBox(height: 10),
+          SelectableText(filename),
+        ],
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('Done')),
+      ],
+    ),
+  );
+}
+
 class ReviewItem {
   ReviewItem(Map<Object?, Object?> data)
     : page = data['page'] as int,
@@ -35,6 +64,7 @@ class StatementReview extends StatefulWidget {
 class _StatementReviewState extends State<StatementReview> {
   late Statement statement = widget.initial;
   bool busy = false;
+  bool exporting = false;
   String? failure;
 
   Future<void> refresh() async {
@@ -51,6 +81,35 @@ class _StatementReviewState extends State<StatementReview> {
       if (mounted) setState(() => failure = widget.errorText(error));
     } finally {
       if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> export() async {
+    final includeCrops = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Export diagnostics ZIP'),
+        content: const Text(
+          'The report includes error messages, page positions, and masked amount text. '
+          'You can add original row images to help troubleshoot. Images can reveal transaction details. '
+          'Review the ZIP before attaching it.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('Report only')),
+          if (statement.reviewItems?.any((item) => !item.fullPage) ?? false)
+            FilledButton(onPressed: () => Navigator.pop(dialog, true), child: const Text('Include row images')),
+        ],
+      ),
+    );
+    if (includeCrops == null || !mounted) return;
+    setState(() { exporting = true; failure = null; });
+    try {
+      await exportDiagnosticFile(context, statementId: statement.id, includeCrops: includeCrops);
+    } catch (error) {
+      if (mounted) setState(() => failure = widget.errorText(error));
+    } finally {
+      if (mounted) setState(() => exporting = false);
     }
   }
 
@@ -78,12 +137,18 @@ class _StatementReviewState extends State<StatementReview> {
                 if (items == null || items.isNotEmpty) ...[
                   const SizedBox(height: 12),
                   OutlinedButton.icon(
-                    onPressed: busy ? null : refresh,
+                    onPressed: busy || exporting ? null : refresh,
                     icon: const Icon(Icons.refresh),
                     label: const Text('Rescan saved PDF'),
                   ),
                 ],
+                OutlinedButton.icon(
+                  onPressed: busy || exporting ? null : export,
+                  icon: const Icon(Icons.folder_zip_outlined),
+                  label: const Text('Export diagnostics ZIP'),
+                ),
                 if (busy) const ImportProgress(label: 'Reviewing the PDF on device…'),
+                if (exporting) const ImportProgress(label: 'Creating diagnostics ZIP…'),
                 if (failure != null) Text(failure!, style: const TextStyle(color: red)),
                 const SizedBox(height: 16),
               ]);

@@ -289,9 +289,22 @@ class _RegisterState extends State<Register> {
             : null,
       );
     } catch (error) {
-      notify(errorText(error));
+      notify(
+        errorText(error),
+        action: error is PlatformException && error.code == 'import'
+            ? SnackBarAction(label: 'Export error', onPressed: exportImportError)
+            : null,
+      );
     } finally {
       if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> exportImportError() async {
+    try {
+      await exportDiagnosticFile(context, includeCrops: false);
+    } catch (error) {
+      notify(errorText(error));
     }
   }
 

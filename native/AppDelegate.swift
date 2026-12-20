@@ -516,8 +516,89 @@ private enum Parser {
     }
 }
 
+private struct DiagnosticsZIP {
+    private struct Entry {
+        let name: Data
+        let crc: UInt32
+        let size: UInt32
+        let offset: UInt32
+    }
+
+    private static let table: [UInt32] = (0..<256).map { index in
+        var value = UInt32(index)
+        for _ in 0..<8 {
+            value = (value >> 1) ^ ((value & 1) == 0 ? 0 : 0xedb88320)
+        }
+        return value
+    }
+
+    private var bytes = Data()
+    private var entries: [Entry] = []
+
+    mutating func add(_ name: String, data: Data) {
+        // Stored ZIP members use CRC-32 for integrity and need no compression library.
+        let path = Data(name.utf8)
+        let crc = data.reduce(UInt32.max) { value, byte in
+            Self.table[Int((value ^ UInt32(byte)) & 0xff)] ^ (value >> 8)
+        } ^ UInt32.max
+        let entry = Entry(name: path, crc: crc, size: UInt32(data.count), offset: UInt32(bytes.count))
+        entries.append(entry)
+        bytes.appendLE(UInt32(0x04034b50))
+        Self.appendFileFields(entry, to: &bytes)
+        bytes.append(path)
+        bytes.append(data)
+    }
+
+    func finish() -> Data {
+        var output = bytes
+        let centralStart = UInt32(output.count)
+        for entry in entries {
+            output.appendLE(UInt32(0x02014b50))
+            output.appendLE(UInt16(20))
+            Self.appendFileFields(entry, to: &output)
+            output.appendLE(UInt16(0)) // Comment length
+            output.appendLE(UInt16(0)) // Disk number
+            output.appendLE(UInt16(0)) // Internal attributes
+            output.appendLE(UInt32(0)) // External attributes
+            output.appendLE(entry.offset)
+            output.append(entry.name)
+        }
+        let centralSize = UInt32(output.count) - centralStart
+        output.appendLE(UInt32(0x06054b50))
+        output.appendLE(UInt16(0))
+        output.appendLE(UInt16(0))
+        output.appendLE(UInt16(entries.count))
+        output.appendLE(UInt16(entries.count))
+        output.appendLE(centralSize)
+        output.appendLE(centralStart)
+        output.appendLE(UInt16(0))
+        return output
+    }
+
+    private static func appendFileFields(_ entry: Entry, to data: inout Data) {
+        data.appendLE(UInt16(20)) // Version needed
+        data.appendLE(UInt16(0x800)) // UTF-8 filenames
+        data.appendLE(UInt16(0)) // Stored
+        data.appendLE(UInt16(0)) // DOS time
+        data.appendLE(UInt16(0x21)) // 1980-01-01
+        data.appendLE(entry.crc)
+        data.appendLE(entry.size)
+        data.appendLE(entry.size)
+        data.appendLE(UInt16(entry.name.count))
+        data.appendLE(UInt16(0)) // Extra field length
+    }
+}
+
+private extension Data {
+    mutating func appendLE<T: FixedWidthInteger>(_ value: T) {
+        var little = value.littleEndian
+        Swift.withUnsafeBytes(of: &little) { append(contentsOf: $0) }
+    }
+}
+
 private final class Vault {
     let fm = FileManager.default
+    private var lastImportError: [String: Any]?
     var inbox: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0] }
 
     func protect(_ url: URL) throws {
@@ -613,6 +694,20 @@ private final class Vault {
     }
 
     func add(_ source: URL, bank: String) throws -> [String: Any] {
+        do {
+            let result = try importStatement(source, bank: bank)
+            lastImportError = nil
+            return result
+        } catch {
+            let reportable = error as NSError
+            lastImportError = ["bank": bank, "operation": "import", "errorDomain": reportable.domain,
+                               "errorCode": reportable.code]
+            if let failure = error as? StatementFailure { lastImportError?["reason"] = failure.errorDescription }
+            throw error
+        }
+    }
+
+    private func importStatement(_ source: URL, bank: String) throws -> [String: Any] {
         let bytes = try readLocalPDF(source)
         let id = SHA256.hash(data: bytes).map { String(format: "%02x", Int($0)) }.joined()
         let target = try find(id)
@@ -621,6 +716,7 @@ private final class Vault {
             throw StatementFailure("Choose a readable PDF without password protection.")
         }
         var record = try Parser.parse(document, bank: bank)
+        record["diagnosticsParserRevision"] = 1
         record["id"] = id
         record["bank"] = bank
         record["filename"] = source.lastPathComponent
@@ -650,11 +746,138 @@ private final class Vault {
         guard rescannedCount >= previousCount else {
             throw StatementFailure("The rescan found \(rescannedCount) transactions. Your saved \(previousCount) transactions are still available.")
         }
+        record["diagnosticsParserRevision"] = 1
         record["id"] = id
         record["bank"] = bank
         record["filename"] = name
         try JSONSerialization.data(withJSONObject: record).write(to: index, options: [.atomic, .completeFileProtection])
         return record
+    }
+
+    func exportDiagnostics(id: String?, includeCrops: Bool) throws -> String {
+        var report: [String: Any] = [
+            "reportVersion": 1,
+            "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
+            "appBuild": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+            "diagnosticsParserRevision": 1,
+            "iosVersion": ProcessInfo.processInfo.operatingSystemVersionString,
+        ]
+        var archive = DiagnosticsZIP()
+        if let id {
+            let folder = try find(id)
+            let manifest = try Data(contentsOf: folder.appendingPathComponent("statement.json"))
+            guard let record = try JSONSerialization.jsonObject(with: manifest) as? [String: Any],
+                  let bank = record["bank"] as? String,
+                  let layout = StatementBank(rawValue: bank),
+                  let document = PDFDocument(url: folder.appendingPathComponent("source.pdf")) else {
+                throw StatementFailure("The saved PDF or its review details are unavailable.")
+            }
+            let items = record["reviewItems"] as? [[String: Any]] ?? []
+            report["statement"] = [
+                "bank": bank, "pageCount": document.pageCount,
+                "parsedRows": (record["rows"] as? [[String: Any]])?.count ?? 0,
+                "unreadableRows": record["skipped"] as? Int ?? 0,
+                "unreadablePages": record["unreadablePages"] as? Int ?? 0,
+                "ocrPages": record["ocrPages"] as? Int ?? 0,
+                "savedParserRevision": record["diagnosticsParserRevision"] as? Int ?? 0,
+            ]
+            report["includesRequestedCrops"] = includeCrops
+            var imageBytes = 0
+            var pages: [Int: [Line]] = [:]
+            var details: [[String: Any]] = []
+            for (index, item) in items.enumerated() {
+                guard let pageIndex = item["page"] as? Int else { continue }
+                let rect = item["crop"] as? [Double] ?? []
+                var detail: [String: Any] = [
+                    "page": pageIndex + 1,
+                    "reason": item["reason"] as? String ?? "Unreadable entry",
+                ]
+                if let page = document.page(at: pageIndex) {
+                    let bounds = page.bounds(for: .cropBox)
+                    detail["pageSizePoints"] = [bounds.width, bounds.height]
+                    detail["rotation"] = page.rotation
+                    if !bounds.isEmpty && !bounds.isInfinite && page.rotation == 0 {
+                        let scale = layout.width / bounds.width
+                        if pages[pageIndex] == nil {
+                            pages[pageIndex] = Parser.lines(page, bounds: bounds, scale: scale)
+                        }
+                        let lines = pages[pageIndex] ?? []
+                        detail["selectableTextLineCount"] = lines.count
+                        if rect.count == 4 {
+                            detail["rowBoundsPoints"] = rect
+                            detail["amountTextPatterns"] = amountPatterns(
+                                layout, lines: lines, page: page, bounds: bounds, rect: rect, scale: scale
+                            )
+                        }
+                    }
+                }
+                if includeCrops && rect.count == 4 {
+                    // Whole pages may contain account information outside the flagged transaction.
+                    if imageBytes < 24 * 1024 * 1024, index < 500,
+                       let image = try? crop(id, index: pageIndex, rect: rect),
+                       imageBytes + image.count <= 24 * 1024 * 1024 {
+                        let name = "row-crops/page-\(pageIndex + 1)-item-\(index + 1).png"
+                        archive.add(name, data: image)
+                        detail["image"] = name
+                        imageBytes += image.count
+                    } else {
+                        detail["imageOmitted"] = "Crop unavailable or export image limit reached."
+                    }
+                }
+                details.append(detail)
+            }
+            report["reviewItems"] = details
+        } else {
+            guard let lastImportError else { throw StatementFailure("There is no recent import error to export.") }
+            report["importError"] = lastImportError
+        }
+        let info = """
+        Smart Statement diagnostics
+        report.json lists review reasons, PDF geometry, and masked amount text.
+        9 stands for a digit, x stands for a letter, and ? stands for another character.
+        If row-crops is present, it contains original transaction images. Review these before sharing.
+        """
+        archive.add("README.txt", data: Data(info.utf8))
+        archive.add("report.json", data: try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]))
+        _ = try directory()
+        let destination = inbox.appendingPathComponent("Diagnostics", isDirectory: true)
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        try protect(destination)
+        let name = "SmartStatement-Diagnostics-\(UUID().uuidString.lowercased()).zip"
+        try archive.finish().write(to: destination.appendingPathComponent(name), options: [.atomic, .completeFileProtection])
+        return name
+    }
+
+    private func amountPatterns(
+        _ bank: StatementBank, lines: [Line], page: PDFPage, bounds: CGRect, rect: [Double], scale: CGFloat
+    ) -> [[String: Any]] {
+        let columns: [(String, Range<CGFloat>)]
+        switch bank {
+        case .saras: columns = [("amount", 360..<530)]
+        case .indus: columns = [("withdrawal", 528..<621), ("deposit", 621..<713)]
+        case .axis: columns = [("debit", 318.5..<381.3), ("credit", 381.3..<444.1)]
+        }
+        let bottom = (rect[1] - bounds.minY) * scale
+        let top = bottom + rect[3] * scale
+        return columns.map { name, range in
+            let glyphText = lines.filter { (bottom...top).contains($0.y) }
+                .map { $0.column(range.lowerBound, range.upperBound) }.filter { !$0.isEmpty }
+            let cell = CGRect(x: bounds.minX + range.lowerBound / scale, y: rect[1],
+                              width: (range.upperBound - range.lowerBound) / scale, height: rect[3])
+            return [
+                "column": name, "glyphText": glyphText.map(maskAmount),
+                "regionText": maskAmount(page.selection(for: cell)?.string ?? ""),
+            ]
+        }
+    }
+
+    private func maskAmount(_ text: String) -> String {
+        String(text.prefix(160).map { character in
+            if character.isNumber { return "9" }
+            if character.isLetter { return "x" }
+            if " .,+-–—−₹()\n".contains(character) { return character }
+            return character.isWhitespace ? " " : "?"
+        })
     }
 
     func crop(_ id: String, index: Int, rect: [Double]) throws -> Data {
@@ -723,6 +946,10 @@ private final class Vault {
                         value = nil
                     case "refreshReview":
                         value = try self.vault.refreshReview(args["id"] as? String ?? "")
+                    case "exportDiagnostics":
+                        value = try self.vault.exportDiagnostics(
+                            id: args["id"] as? String, includeCrops: args["includeCrops"] as? Bool ?? false
+                        )
                     case "crop":
                         let data = try self.vault.crop(args["id"] as? String ?? "",
                             index: args["page"] as? Int ?? -1, rect: args["crop"] as? [Double] ?? [])

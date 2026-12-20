@@ -36,3 +36,9 @@ The app uses Apple's PDFKit and stores PDFs and extracted rows in its private Ap
 The same PDF cannot be imported twice. Different exports with overlapping transactions can show repeated entries. Remove a statement from the register using the trash button. The original PDF remains in its existing Files folder.
 
 The parser is based on the supplied layouts and tries on-device Apple Vision text recognition when a page yields no transaction rows from the PDF text layer. Use **Review unreadable entries** on the import card to open each located row crop. If the parser cannot locate individual rows on a page, review the whole page. Older imports with unreadable counts can be rescanned from their saved PDFs. Rows awaiting review stay outside the register and its totals. Other layouts, rotated pages, and password-protected PDFs may require a fresh export from the bank. Review extracted rows against the source before reconciliation.
+
+## Export diagnostics
+
+Open **Statements → Review unreadable entries → Export diagnostics ZIP**. Choose **Report only** for a masked JSON report, or **Include row images** for the report and crops of flagged transactions. Whole pages and the original PDF are excluded. For an import that fails before creating a statement, tap **Export error** in the error notification.
+
+Find the ZIP in **Files → On My iPhone → Smart Statement → Diagnostics**. Review any included images before sharing. They can contain transaction details.
