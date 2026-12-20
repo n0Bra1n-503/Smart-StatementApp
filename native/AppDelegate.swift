@@ -222,6 +222,25 @@ private enum Parser {
         return (text, party?.isEmpty == false ? party! : (text.isEmpty ? "Unknown party" : text))
     }
 
+    static func indusParty(_ narration: String, amount: Int, fallback: String) -> String {
+        let joined = narration.replacingOccurrences(of: #"\\[ \t]*\r?\n[ \t]*"#, with: "", options: .regularExpression)
+        let fields = joined.split(separator: "/", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let code = fields.first?.uppercased()
+        if code == "IMPS", fields.count >= 5,
+           fields[3].range(of: #"^[A-Z]{4}$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            let party = fields[4].replacingOccurrences(of: #"(?i)MSME$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+            return party.isEmpty ? fallback : party
+        }
+        if amount > 0, code == "R" || code == "N" {
+            let details = fields.dropFirst(3).filter { !$0.isEmpty }
+            if !details.isEmpty { return details.suffix(3).joined(separator: " / ") }
+        }
+        return fallback
+    }
+
     static func parse(_ document: PDFDocument, bank identifier: String) throws -> [String: Any] {
         guard let bank = StatementBank(rawValue: identifier), document.pageCount > 0 else {
             throw StatementFailure("Choose a bank statement PDF with at least one page.")
@@ -548,7 +567,10 @@ private enum Parser {
                 result.issues.append(issue)
                 continue
             }
-            let (description, party) = narration(descriptionLines, bank: bank)
+            let (description, extractedParty) = narration(descriptionLines, bank: bank)
+            let party = bank == .indus
+                ? indusParty(description, amount: amountValue, fallback: extractedParty)
+                : extractedParty
             result.rows.append(["day": day, "amount": amountValue, "party": party, "description": description,
                                 "page": page, "crop": crop])
         }
@@ -679,8 +701,19 @@ private final class Vault {
             .filter { isID($0.lastPathComponent) }
             .map {
                 let data = try Data(contentsOf: $0.appendingPathComponent("statement.json"))
-                guard let statement = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                guard var statement = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     throw StatementFailure("A saved statement could not be read.")
+                }
+                if statement["bank"] as? String == StatementBank.indus.rawValue,
+                   let rows = statement["rows"] as? [[String: Any]] {
+                    statement["rows"] = rows.map { original in
+                        guard let narration = original["description"] as? String,
+                              let amount = original["amount"] as? Int,
+                              let party = original["party"] as? String else { return original }
+                        var row = original
+                        row["party"] = Parser.indusParty(narration, amount: amount, fallback: party)
+                        return row
+                    }
                 }
                 return statement
             }
