@@ -368,58 +368,55 @@ private enum Parser {
         return deposit - withdrawal
     }
 
-    private static func splitAmount(_ lines: [Line], debit: Range<CGFloat>, credit: Range<CGFloat>) -> Int? {
-        signedAmount(
-            withdrawal: cellAmount(cellTexts(lines, column: debit), normalizeSpacing: false),
-            deposit: cellAmount(cellTexts(lines, column: credit), normalizeSpacing: false)
-        )
+    static func cellRegion(_ column: Range<CGFloat>, row: CGRect, bounds: CGRect, scale: CGFloat) -> CGRect {
+        CGRect(x: bounds.minX + column.lowerBound / scale, y: row.minY,
+               width: (column.upperBound - column.lowerBound) / scale, height: row.height)
     }
 
-    private static func indusAmount(
-        _ lines: [Line], source: PDFPage?, row: CGRect, bounds: CGRect, scale: CGFloat
+    private static func bankAmount(
+        _ lines: [Line], source: PDFPage?, row: CGRect, bounds: CGRect, scale: CGFloat, bank: StatementBank
     ) -> (value: Int?, usedOCR: Bool) {
-        let withdrawal = cellAmount(cellTexts(lines, column: indusDebit), normalizeSpacing: true)
-        let deposit = cellAmount(cellTexts(lines, column: indusCredit), normalizeSpacing: true)
+        let debit = bank == .axis ? 318.5..<381.3 : indusDebit
+        let credit = bank == .axis ? 381.3..<444.1 : indusCredit
+        let normalizeSpacing = bank == .indus
+        if let source, !row.isEmpty {
+            // Reassembled PDF glyphs can mix a digit from an adjacent cell with this one.
+            // Read each original cell before considering the reconstructed text.
+            let debitText = source.selection(for: cellRegion(debit, row: row, bounds: bounds, scale: scale))?.string
+            let creditText = source.selection(for: cellRegion(credit, row: row, bounds: bounds, scale: scale))?.string
+            let withdrawal = cellAmount([debitText ?? ""], normalizeSpacing: normalizeSpacing)
+            let deposit = cellAmount([creditText ?? ""], normalizeSpacing: normalizeSpacing)
+            if let value = signedAmount(withdrawal: withdrawal, deposit: deposit) {
+                return (value, false)
+            }
+            if let withdrawal, let deposit, (withdrawal != 0 || deposit != 0) {
+                // Two readable nonzero values or a negative value cannot be assigned safely.
+                return (nil, false)
+            }
+        }
+
+        let withdrawal = cellAmount(cellTexts(lines, column: debit), normalizeSpacing: normalizeSpacing)
+        let deposit = cellAmount(cellTexts(lines, column: credit), normalizeSpacing: normalizeSpacing)
         if let value = signedAmount(withdrawal: withdrawal, deposit: deposit) {
             return (value, false)
         }
-        guard let source, !row.isEmpty, !((withdrawal ?? 0) > 0 && (deposit ?? 0) > 0) else {
-            return (nil, false)
-        }
+        guard bank == .indus, let source, !row.isEmpty,
+              !((withdrawal ?? 0) > 0 && (deposit ?? 0) > 0) else { return (nil, false) }
 
-        func region(_ column: Range<CGFloat>) -> CGRect {
-            CGRect(x: bounds.minX + column.lowerBound / scale, y: row.minY,
-                   width: (column.upperBound - column.lowerBound) / scale, height: row.height)
-        }
-
-        // A recovered reading must agree with any positive amount the text layer already read.
-        func recovered(_ debit: Int?, _ credit: Int?) -> Int? {
-            if let withdrawal, withdrawal > 0, debit != withdrawal { return nil }
-            if let deposit, deposit > 0, credit != deposit { return nil }
-            return signedAmount(withdrawal: debit, deposit: credit)
-        }
-
-        let selectedDebit = source.selection(for: region(indusDebit))?.string ?? ""
-        let selectedCredit = source.selection(for: region(indusCredit))?.string ?? ""
-        if let value = recovered(
-            cellAmount([selectedDebit], normalizeSpacing: true),
-            cellAmount([selectedCredit], normalizeSpacing: true)
-        ) {
-            return (value, false)
-        }
-
-        // OCR only the two transaction cells. The cheque and balance columns stay outside this image.
-        let boundsOfAmounts = region(indusDebit.lowerBound..<indusCredit.upperBound)
+        // OCR is a fallback for these two cells only. Exclude cheque and running balance.
+        let boundsOfAmounts = cellRegion(debit.lowerBound..<credit.upperBound, row: row, bounds: bounds, scale: scale)
         guard let scanned = try? recognizedLines(source, bounds: boundsOfAmounts, scale: scale) else {
             return (nil, false)
         }
-        let divider = indusCredit.lowerBound - indusDebit.lowerBound
+        let divider = credit.lowerBound - debit.lowerBound
         let scanDebit = cellAmount(cellTexts(scanned, column: 0..<divider), normalizeSpacing: true)
         let scanCredit = cellAmount(
-            cellTexts(scanned, column: divider..<(indusCredit.upperBound - indusDebit.lowerBound)),
+            cellTexts(scanned, column: divider..<(credit.upperBound - debit.lowerBound)),
             normalizeSpacing: true
         )
-        let value = recovered(scanDebit, scanCredit)
+        if let withdrawal, withdrawal > 0, scanDebit != withdrawal { return (nil, false) }
+        if let deposit, deposit > 0, scanCredit != deposit { return (nil, false) }
+        let value = signedAmount(withdrawal: scanDebit, deposit: scanCredit)
         return (value, value != nil)
     }
 
@@ -444,13 +441,45 @@ private enum Parser {
         return "The amount could not be recovered consistently from this row."
     }
 
+    private static func recoverAxisDates(_ lines: [Line], page: PDFPage, bounds: CGRect, scale: CGFloat) -> [Line] {
+        let column = StatementBank.axis.dateColumn
+        let region = cellRegion(column, row: bounds, bounds: bounds, scale: scale)
+        guard let selected = page.selection(for: region) else { return lines }
+        var repaired = lines
+        for item in selected.selectionsByLine() {
+            guard let text = item.string, date(text, yearFirst: false) != nil else { continue }
+            let rect = item.bounds(for: page)
+                .offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+                .applying(CGAffineTransform(scaleX: scale, y: scale))
+            guard !rect.isEmpty, !rect.isInfinite, column.contains(rect.midX) else { continue }
+            let dateGlyph = Glyph(text: text, box: rect)
+            if let index = repaired.indices.min(by: {
+                abs(repaired[$0].y - rect.midY) < abs(repaired[$1].y - rect.midY)
+            }), abs(repaired[index].y - rect.midY) < 4 {
+                let original = repaired[index].column(column.lowerBound, column.upperBound)
+                if date(original, yearFirst: false) != nil { continue }
+                repaired[index].glyphs.removeAll { column.contains($0.box.midX) }
+                repaired[index].glyphs.append(dateGlyph)
+            } else {
+                repaired.append(Line(glyphs: [dateGlyph]))
+            }
+        }
+        return repaired.sorted { $0.y > $1.y }
+    }
+
     private static func parseRows(
         _ lines: [Line], page: Int, bounds: CGRect, scale: CGFloat, bank: StatementBank,
         sourcePage: PDFPage? = nil
     ) -> RowResult {
         let dateColumn = bank.dateColumn
         let cropColumn = bank.cropColumn
-        let table = lines.filter { $0.y > (bank == .indus ? 26 : 31) }
+        let pageLines: [Line]
+        if bank == .axis, let sourcePage {
+            pageLines = recoverAxisDates(lines, page: sourcePage, bounds: bounds, scale: scale)
+        } else {
+            pageLines = lines
+        }
+        let table = pageLines.filter { $0.y > (bank == .indus ? 26 : 31) }
         let starts = table.indices.filter { index in
             let value = table[index].column(dateColumn.lowerBound, dateColumn.upperBound)
             if date(value, yearFirst: bank == .indus) != nil { return true }
@@ -471,7 +500,6 @@ private enum Parser {
                 // Only take text above it inside this row, before the preceding dated row.
                 let previous = number > 0 ? starts[number - 1] + 1 : 0
                 rowLines = Array(table[previous...start].reversed().prefix { $0.y - line.y < 20 }.reversed())
-                amountValue = splitAmount(rowLines, debit: 318.5..<381.3, credit: 381.3..<444.1)
                 descriptionLines = rowLines.map { $0.column(130, 318.5) }.filter { !$0.isEmpty }
             case .indus:
                 rowLines = Array(table[start..<end].prefix { line.y - $0.y < 82 })
@@ -488,10 +516,10 @@ private enum Parser {
             let crop = [bounds.minX + cropColumn.lowerBound / scale, bounds.minY + bottom / scale,
                         (cropColumn.upperBound - cropColumn.lowerBound) / scale, (top - bottom) / scale]
             let day = date(line.column(dateColumn.lowerBound, dateColumn.upperBound), yearFirst: bank == .indus)
-            if bank == .indus {
+            if bank == .indus || bank == .axis {
                 let row = CGRect(x: crop[0], y: crop[1], width: crop[2], height: crop[3])
-                let recovered = indusAmount(
-                    rowLines, source: day == nil ? nil : sourcePage, row: row, bounds: bounds, scale: scale
+                let recovered = bankAmount(
+                    rowLines, source: day == nil ? nil : sourcePage, row: row, bounds: bounds, scale: scale, bank: bank
                 )
                 amountValue = recovered.value
                 result.usedAmountOCR = result.usedAmountOCR || recovered.usedOCR
@@ -716,7 +744,7 @@ private final class Vault {
             throw StatementFailure("Choose a readable PDF without password protection.")
         }
         var record = try Parser.parse(document, bank: bank)
-        record["diagnosticsParserRevision"] = 1
+        record["diagnosticsParserRevision"] = 2
         record["id"] = id
         record["bank"] = bank
         record["filename"] = source.lastPathComponent
@@ -746,7 +774,7 @@ private final class Vault {
         guard rescannedCount >= previousCount else {
             throw StatementFailure("The rescan found \(rescannedCount) transactions. Your saved \(previousCount) transactions are still available.")
         }
-        record["diagnosticsParserRevision"] = 1
+        record["diagnosticsParserRevision"] = 2
         record["id"] = id
         record["bank"] = bank
         record["filename"] = name
@@ -759,7 +787,7 @@ private final class Vault {
             "reportVersion": 1,
             "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
             "appBuild": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
-            "diagnosticsParserRevision": 1,
+            "diagnosticsParserRevision": 2,
             "iosVersion": ProcessInfo.processInfo.operatingSystemVersionString,
         ]
         var archive = DiagnosticsZIP()
@@ -862,8 +890,8 @@ private final class Vault {
         return columns.map { name, range in
             let glyphText = lines.filter { (bottom...top).contains($0.y) }
                 .map { $0.column(range.lowerBound, range.upperBound) }.filter { !$0.isEmpty }
-            let cell = CGRect(x: bounds.minX + range.lowerBound / scale, y: rect[1],
-                              width: (range.upperBound - range.lowerBound) / scale, height: rect[3])
+            let row = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
+            let cell = Parser.cellRegion(range, row: row, bounds: bounds, scale: scale)
             return [
                 "column": name, "glyphText": glyphText.map(maskAmount),
                 "regionText": maskAmount(page.selection(for: cell)?.string ?? ""),
