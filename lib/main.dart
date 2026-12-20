@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 part 'onboarding.dart';
+part 'statement_review.dart';
 
 const local = MethodChannel('smartstatement/local');
 const ink = Color(0xff142b32);
@@ -19,7 +20,8 @@ const amountFeatures = [FontFeature.tabularFigures()];
 
 enum Bank {
   saras('Saraswat', Icons.account_balance_outlined),
-  indus('IndusInd', Icons.account_balance_wallet_outlined);
+  indus('IndusInd', Icons.account_balance_wallet_outlined),
+  axis('Axis Bank', Icons.account_balance_rounded);
 
   const Bank(this.label, this.icon);
   final String label;
@@ -50,19 +52,33 @@ class Statement {
     : id = data['id'] as String,
       bank = Bank.values.byName(data['bank'] as String),
       filename = data['filename'] as String,
-      from = DateTime.parse(data['from'] as String),
-      to = DateTime.parse(data['to'] as String),
+      from = data['from'] is String ? DateTime.parse(data['from'] as String) : null,
+      to = data['to'] is String ? DateTime.parse(data['to'] as String) : null,
       suppliedPeriod = data['periodFromHeader'] as bool,
       skipped = data['skipped'] as int,
       ocrPages = data['ocrPages'] as int? ?? 0,
       unreadablePages = data['unreadablePages'] as int? ?? 0,
+      reviewItems = (data['reviewItems'] as List?)
+          ?.cast<Map<Object?, Object?>>()
+          .map(ReviewItem.new)
+          .toList(),
       records = (data['rows'] as List).cast<Map<Object?, Object?>>();
 
   final String id, filename;
   final Bank bank;
-  final DateTime from, to;
+  final DateTime? from, to;
   final bool suppliedPeriod;
   final int skipped, ocrPages, unreadablePages;
+  final List<ReviewItem>? reviewItems;
+
+  bool get needsReview => skipped > 0 || unreadablePages > 0;
+
+  String get periodLabel {
+    final start = from;
+    final end = to;
+    if (start == null || end == null) return 'Date range unavailable';
+    return '${dateLabel(start)} – ${dateLabel(end)}';
+  }
 
   String get importNotes => [
     if (skipped > 0) '$skipped unreadable rows',
@@ -188,8 +204,24 @@ class _RegisterState extends State<Register> {
   String errorText(Object error) => error is PlatformException && error.message != null
       ? error.message! : 'The local operation could not be completed.';
 
-  void notify(String message) {
-    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  void notify(String message, {SnackBarAction? action}) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message), action: action));
+    }
+  }
+
+  void reviewStatement(Statement statement) {
+    Navigator.push(context, MaterialPageRoute<void>(
+      builder: (_) => StatementReview(
+        initial: statement,
+        onRefresh: (updated) {
+          if (!mounted) return;
+          final index = statements.indexWhere((record) => record.id == updated.id);
+          if (index >= 0) setState(() => statements[index] = updated);
+        },
+        errorText: errorText,
+      ),
+    ));
   }
 
   Future<void> load() async {
@@ -247,9 +279,15 @@ class _RegisterState extends State<Register> {
       if (data == null || !mounted) return;
       final statement = Statement(data);
       setState(() => statements.add(statement));
-      notify(statement.importNotes.isEmpty
-          ? '${statement.records.length} transactions imported'
-          : '${statement.records.length} transactions imported · ${statement.importNotes}');
+      final summary = statement.records.isEmpty
+          ? 'Statement saved for review'
+          : '${statement.records.length} transactions imported';
+      notify(
+        statement.importNotes.isEmpty ? summary : '$summary · ${statement.importNotes}',
+        action: statement.needsReview
+            ? SnackBarAction(label: 'Review', onPressed: () => reviewStatement(statement))
+            : null,
+      );
     } catch (error) {
       notify(errorText(error));
     } finally {
@@ -459,7 +497,7 @@ class _RegisterState extends State<Register> {
               EmptyPanel(
                 icon: Icons.account_balance_wallet_outlined,
                 title: 'Your transaction register',
-                description: 'Import a Saraswat or IndusInd PDF to see your bank transactions together by date.',
+                description: 'Import a bank statement PDF to see your transactions together by date.',
                 action: FilledButton.icon(
                   onPressed: () => setState(() => destination = 1),
                   icon: const Icon(Icons.add_rounded),
@@ -570,13 +608,19 @@ class _RegisterState extends State<Register> {
                   padding: const EdgeInsets.only(top: 3),
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                     Text(statement.filename, maxLines: 1, overflow: TextOverflow.ellipsis),
-                    Text('${dateLabel(statement.from)} – ${dateLabel(statement.to)}'),
+                    Text(statement.periodLabel),
                     Text('${statement.records.length} transactions'
                       '${statement.suppliedPeriod ? '' : ' · dates from transactions'}'),
                     if (enabledBanks?.contains(statement.bank) == false)
                       const Text('Hidden from register', style: TextStyle(color: muted)),
                     if (statement.importNotes.isNotEmpty)
                       Text(statement.importNotes, style: const TextStyle(color: Color(0xff82431e))),
+                    if (statement.needsReview)
+                      TextButton.icon(
+                        onPressed: busy ? null : () => reviewStatement(statement),
+                        icon: const Icon(Icons.find_in_page_outlined, size: 18),
+                        label: const Text('Review unreadable entries'),
+                      ),
                   ]),
                 ),
                 trailing: IconButton(

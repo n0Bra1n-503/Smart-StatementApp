@@ -36,6 +36,47 @@ private struct Line {
     var text: String { column(-.greatestFiniteMagnitude, .greatestFiniteMagnitude) }
 }
 
+private enum StatementBank: String, CaseIterable {
+    case saras, indus, axis
+
+    var width: CGFloat {
+        switch self {
+        case .saras: return 782
+        case .indus: return 842
+        case .axis: return 595
+        }
+    }
+
+    var dateColumn: Range<CGFloat> {
+        switch self {
+        case .saras: return 0..<124
+        case .indus: return 0..<120
+        case .axis: return 35..<83
+        }
+    }
+
+    var cropColumn: Range<CGFloat> {
+        switch self {
+        case .saras: return 10..<530
+        case .indus: return 36..<713
+        case .axis: return 36..<444
+        }
+    }
+
+    var brandMarkers: [String] {
+        switch self {
+        case .saras: return ["saraswat bank", "saraswat co-operative bank"]
+        case .indus: return ["indusind bank"]
+        case .axis: return ["statement of axis account"]
+        }
+    }
+}
+
+private struct RowResult {
+    var rows: [[String: Any]] = []
+    var issues: [[String: Any]] = []
+}
+
 private enum Parser {
     static func lines(_ page: PDFPage, bounds: CGRect, scale: CGFloat) -> [Line] {
         guard let text = page.string else { return [] }
@@ -140,7 +181,8 @@ private enum Parser {
         return whole * 100 + (value.hasPrefix("-") ? -fraction : fraction)
     }
 
-    static func narration(_ raw: [String], indus: Bool) -> (String, String) {
+    static func narration(_ raw: [String], bank: StatementBank) -> (String, String) {
+        let indus = bank == .indus
         var text = ""
         for (index, piece) in raw.enumerated() {
             if index == 0 { text = piece; continue }
@@ -159,7 +201,14 @@ private enum Parser {
         let parts = text.split(whereSeparator: { "/:".contains($0) })
             .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         var party: String?
-        if indus, let code = parts.first?.uppercased() {
+        if bank == .axis {
+            let code = parts.first?.uppercased()
+            if let code, ["NEFT", "RTGS", "IMPS"].contains(code), parts.count >= 3 {
+                party = parts.last
+            } else if code == "UPI", parts.count >= 4 {
+                party = parts[3]
+            }
+        } else if indus, let code = parts.first?.uppercased() {
             let index: Int? = ["N", "R"].contains(code) ? 3 : (code == "IMPS" ? 4 : nil)
             if let index, parts.indices.contains(index) {
                 party = parts[index].replacingOccurrences(of: #"(?i)MSME$"#, with: "", options: .regularExpression)
@@ -173,131 +222,188 @@ private enum Parser {
         return (text, party?.isEmpty == false ? party! : (text.isEmpty ? "Unknown party" : text))
     }
 
-    static func parse(_ document: PDFDocument, bank: String) throws -> [String: Any] {
-        let indus = bank == "indus"
+    static func parse(_ document: PDFDocument, bank identifier: String) throws -> [String: Any] {
+        guard let bank = StatementBank(rawValue: identifier), document.pageCount > 0 else {
+            throw StatementFailure("Choose a bank statement PDF with at least one page.")
+        }
         var rows: [[String: Any]] = []
-        var skipped = 0
-        var from: String?
-        var to: String?
+        var issues: [[String: Any]] = []
+        var period: (String, String)?
         var ocrPages = 0
-        var unreadablePages = 0
         for index in 0..<document.pageCount {
-            guard let page = document.page(at: index) else {
-                unreadablePages += 1
-                continue
-            }
+            guard let page = document.page(at: index) else { continue }
             let bounds = page.bounds(for: .cropBox)
             guard page.rotation == 0, !bounds.isEmpty, !bounds.isInfinite else {
-                unreadablePages += 1
+                issues.append(pageIssue(index))
                 continue
             }
-            let scale: CGFloat = (indus ? 842 : 782) / bounds.width
-            let nativeLines = lines(page, bounds: bounds, scale: scale)
-            if index == 0 && wrongBank(nativeLines, indus: indus) {
-                throw StatementFailure("This PDF appears to be from the other bank. Use that bank’s Add button.")
-            }
-            var pageLines = nativeLines
-            var pageRows = parseRows(pageLines, page: index, bounds: bounds, scale: scale, indus: indus)
-            if pageRows.rows.isEmpty {
-                if let scanned = try? recognizedLines(page, bounds: bounds, scale: scale) {
-                    if index == 0 && wrongBank(scanned, indus: indus) {
-                        throw StatementFailure("This PDF appears to be from the other bank. Use that bank’s Add button.")
-                    }
-                    let scannedRows = parseRows(scanned, page: index, bounds: bounds, scale: scale, indus: indus)
-                    if !scannedRows.rows.isEmpty {
-                        ocrPages += 1
-                        pageLines = scanned
-                        pageRows = scannedRows
-                    }
+            let scale = bank.width / bounds.width
+            var pageLines = lines(page, bounds: bounds, scale: scale)
+            if index == 0 && wrongBank(pageLines, bank: bank) { throw wrongBankError() }
+            var parsed = parseRows(pageLines, page: index, bounds: bounds, scale: scale, bank: bank)
+            if parsed.rows.isEmpty && !isNonTransactionPage(pageLines),
+               let scanned = try? recognizedLines(page, bounds: bounds, scale: scale) {
+                if index == 0 && wrongBank(scanned, bank: bank) { throw wrongBankError() }
+                let scannedRows = parseRows(scanned, page: index, bounds: bounds, scale: scale, bank: bank)
+                if !scannedRows.rows.isEmpty || scannedRows.issues.count > parsed.issues.count {
+                    pageLines = scanned
+                    parsed = scannedRows
+                    ocrPages += 1
                 }
             }
-            if pageRows.rows.isEmpty { unreadablePages += 1 }
-            rows.append(contentsOf: pageRows.rows)
-            skipped += pageRows.skipped
-            for line in pageLines {
-                let text = line.text
-                if indus, let colon = text.firstIndex(of: ":"), text.lowercased().contains("period") {
-                    let parts = text[text.index(after: colon)...].components(separatedBy: " - ")
-                    if parts.count == 2 {
-                        let format = DateFormatter()
-                        format.locale = Locale(identifier: "en_US_POSIX")
-                        format.timeZone = TimeZone(secondsFromGMT: 0)
-                        format.dateFormat = "d MMMM yyyy"
-                        let dates = parts.compactMap { format.date(from: $0.trimmingCharacters(in: .whitespaces)) }
-                        format.dateFormat = "yyyy-MM-dd"
-                        if dates.count == 2 { from = format.string(from: dates[0]); to = format.string(from: dates[1]) }
-                    }
-                } else if !indus, text.lowercased().contains("date from"), text.lowercased().contains("date to") {
-                    from = date(line.column(200, 315), yearFirst: false)
-                    to = date(line.column(582, 685), yearFirst: false)
-                }
+            if parsed.rows.isEmpty && parsed.issues.isEmpty && !isNonTransactionPage(pageLines) {
+                issues.append(pageIssue(index))
             }
+            rows.append(contentsOf: parsed.rows)
+            issues.append(contentsOf: parsed.issues)
+            if period == nil { period = statementPeriod(pageLines, bank: bank) }
         }
-        guard !rows.isEmpty else {
-            let label = indus ? "IndusInd" : "Saraswat"
-            throw StatementFailure("No dated transactions with readable amounts were found for \(label). Check that you selected the right bank. This export may use a different layout.")
+        guard !rows.isEmpty || !issues.isEmpty else {
+            throw StatementFailure("No transaction rows or pages to review were found in this PDF.")
         }
         let dates = rows.compactMap { $0["day"] as? String }.sorted()
-        return ["rows": rows, "from": from ?? dates.first!, "to": to ?? dates.last!,
-                "periodFromHeader": from != nil && to != nil, "skipped": skipped,
-                "ocrPages": ocrPages, "unreadablePages": unreadablePages]
+        var record: [String: Any] = [
+            "rows": rows, "reviewItems": issues,
+            "periodFromHeader": period != nil,
+            "skipped": issues.filter { $0["crop"] != nil }.count,
+            "ocrPages": ocrPages, "unreadablePages": issues.filter { $0["crop"] == nil }.count,
+        ]
+        record["from"] = period?.0 ?? dates.first
+        record["to"] = period?.1 ?? dates.last
+        return record
     }
 
-    private static func wrongBank(_ lines: [Line], indus: Bool) -> Bool {
-        let heading = lines.prefix {
-            date($0.column(0, 124), yearFirst: true) == nil
+    private static func statementPeriod(_ lines: [Line], bank: StatementBank) -> (String, String)? {
+        for line in lines {
+            let text = line.text
+            switch bank {
+            case .axis:
+                let pattern = #"(?i)from\s*:\s*([0-9 -]+?)\s+to\s*:\s*([0-9 -]+)"#
+                guard let regex = try? NSRegularExpression(pattern: pattern),
+                      let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+                      let first = Range(match.range(at: 1), in: text),
+                      let last = Range(match.range(at: 2), in: text),
+                      let start = date(String(text[first]), yearFirst: false),
+                      let end = date(String(text[last]), yearFirst: false) else { continue }
+                return (start, end)
+            case .indus:
+                guard text.lowercased().contains("period"), let colon = text.firstIndex(of: ":") else { continue }
+                let parts = text[text.index(after: colon)...].components(separatedBy: " - ")
+                guard parts.count == 2 else { continue }
+                let format = DateFormatter()
+                format.locale = Locale(identifier: "en_US_POSIX")
+                format.timeZone = TimeZone(secondsFromGMT: 0)
+                format.dateFormat = "d MMMM yyyy"
+                let dates = parts.compactMap { format.date(from: $0.trimmingCharacters(in: .whitespaces)) }
+                guard dates.count == 2 else { continue }
+                format.dateFormat = "yyyy-MM-dd"
+                return (format.string(from: dates[0]), format.string(from: dates[1]))
+            case .saras:
+                guard text.lowercased().contains("date from"), text.lowercased().contains("date to"),
+                      let start = date(line.column(200, 315), yearFirst: false),
+                      let end = date(line.column(582, 685), yearFirst: false) else { continue }
+                return (start, end)
+            }
         }
-        let body = heading.map(\.text).joined(separator: " ").lowercased()
-        if body.contains("saraswat") && body.contains("indusind") { return false }
-        return indus ? body.contains("saraswat bank") : body.contains("indusind bank")
+        return nil
     }
 
-    private static func parseRows(_ lines: [Line], page: Int, bounds: CGRect, scale: CGFloat, indus: Bool)
-        -> (rows: [[String: Any]], skipped: Int) {
-        let dateRight: CGFloat = indus ? 120 : 124
-        let table = lines.filter { $0.y > (indus ? 26 : 31) }
-        let starts = table.indices.filter {
-            date(table[$0].column(0, dateRight), yearFirst: indus) != nil
+    private static func wrongBankError() -> StatementFailure {
+        StatementFailure("This PDF appears to be from another bank. Use that bank’s Add button.")
+    }
+
+    private static func wrongBank(_ lines: [Line], bank: StatementBank) -> Bool {
+        let column = bank.dateColumn
+        let heading = lines.prefix { date($0.column(column.lowerBound, column.upperBound), yearFirst: true) == nil }
+        let text = heading.prefix(25).map(\.text).joined(separator: " ").lowercased()
+        let recognized = StatementBank.allCases.filter { candidate in
+            candidate.brandMarkers.contains { text.contains($0) }
         }
-        var rows: [[String: Any]] = []
-        var skipped = 0
+        return recognized.count == 1 && recognized.first != bank
+    }
+
+    private static func isNonTransactionPage(_ lines: [Line]) -> Bool {
+        let heading = lines.prefix(8).map(\.text).joined(separator: " ").lowercased()
+        return heading.contains("legends :") || heading.contains("legends:") ||
+            heading.hasPrefix("invoice ") || heading == "invoice"
+    }
+
+    private static func pageIssue(_ index: Int) -> [String: Any] {
+        ["page": index, "reason": "Could not locate individual transaction rows on this page."]
+    }
+
+    private static func splitAmount(_ lines: [Line], debit: Range<CGFloat>, credit: Range<CGFloat>) -> Int? {
+        let blank: Set<String> = ["", "-", "–", "—", "−"]
+        let withdrawals = lines.map { $0.column(debit.lowerBound, debit.upperBound) }.filter { !blank.contains($0) }
+        let deposits = lines.map { $0.column(credit.lowerBound, credit.upperBound) }.filter { !blank.contains($0) }
+        guard withdrawals.count <= 1, deposits.count <= 1,
+              let withdrawn = amount(withdrawals.first ?? "0"),
+              let deposited = amount(deposits.first ?? "0"),
+              withdrawn >= 0, deposited >= 0,
+              (withdrawn > 0) != (deposited > 0) else { return nil }
+        return deposited - withdrawn
+    }
+
+    private static func parseRows(_ lines: [Line], page: Int, bounds: CGRect, scale: CGFloat, bank: StatementBank)
+        -> RowResult {
+        let dateColumn = bank.dateColumn
+        let cropColumn = bank.cropColumn
+        let table = lines.filter { $0.y > (bank == .indus ? 26 : 31) }
+        let starts = table.indices.filter { index in
+            let value = table[index].column(dateColumn.lowerBound, dateColumn.upperBound)
+            if date(value, yearFirst: bank == .indus) != nil { return true }
+            let compact = value.replacingOccurrences(of: " ", with: "")
+            return compact.range(of: #"^(?:[0-9OIl]{1,2}[-./][0-9OIl]{1,2}[-./][0-9OIl]{4}|[0-9OIl]{4}[-./][0-9OIl]{1,2}[-./][0-9OIl]{1,2})$"#,
+                                 options: .regularExpression) != nil
+        }
+        var result = RowResult()
         for (number, start) in starts.enumerated() {
             let line = table[start]
             let end = number + 1 < starts.count ? starts[number + 1] : table.count
             let amountValue: Int?
             let descriptionLines: [String]
-            let rowLines = table[start..<end].prefix { line.y - $0.y < (indus ? 82 : 76) }
-            if indus {
-                let debit = amount(line.column(528, 621))
-                let credit = amount(line.column(621, 713))
-                let withdrawal = line.column(528, 621)
-                let deposit = line.column(621, 713)
-                let blank: Set<String> = ["", "-", "–"]
-                let valid = (debit != nil || blank.contains(withdrawal)) &&
-                    (credit != nil || blank.contains(deposit)) &&
-                    (debit ?? 0) >= 0 && (credit ?? 0) >= 0
-                amountValue = valid && ((debit ?? 0) > 0) != ((credit ?? 0) > 0) ?
-                    (credit ?? 0) - (debit ?? 0) : nil
+            let rowLines: [Line]
+            switch bank {
+            case .axis:
+                // Axis aligns the date with the bottom line of wrapped particulars.
+                // Only take text above it inside this row, before the preceding dated row.
+                let previous = number > 0 ? starts[number - 1] + 1 : 0
+                rowLines = Array(table[previous...start].reversed().prefix { $0.y - line.y < 20 }.reversed())
+                amountValue = splitAmount(rowLines, debit: 318.5..<381.3, credit: 381.3..<444.1)
+                descriptionLines = rowLines.map { $0.column(130, 318.5) }.filter { !$0.isEmpty }
+            case .indus:
+                rowLines = Array(table[start..<end].prefix { line.y - $0.y < 82 })
+                amountValue = splitAmount([line], debit: 528..<621, credit: 621..<713)
                 descriptionLines = rowLines.map { $0.column(120, 367) }.filter { !$0.isEmpty }
-            } else {
+            case .saras:
+                rowLines = Array(table[start..<end].prefix { line.y - $0.y < 76 })
                 amountValue = amount(line.column(360, 530))
                 descriptionLines = rowLines.dropFirst().map { $0.column(10, 255) }.filter { !$0.isEmpty }
             }
-            guard !descriptionLines.isEmpty, let amountValue, let day = date(line.column(0, dateRight), yearFirst: indus) else {
-                skipped += 1
+
+            let sourceGlyphs = rowLines.flatMap(\.glyphs)
+            let top = min(bounds.height * scale, (sourceGlyphs.map { $0.box.maxY }.max() ?? line.y) + 2)
+            let bottom = max(0, (sourceGlyphs.map { $0.box.minY }.min() ?? line.y) - 2)
+            let crop = [bounds.minX + cropColumn.lowerBound / scale, bounds.minY + bottom / scale,
+                        (cropColumn.upperBound - cropColumn.lowerBound) / scale, (top - bottom) / scale]
+            let day = date(line.column(dateColumn.lowerBound, dateColumn.upperBound), yearFirst: bank == .indus)
+            guard !descriptionLines.isEmpty, let amountValue, let day else {
+                var fields: [String] = []
+                if day == nil { fields.append("date") }
+                if amountValue == nil { fields.append("amount") }
+                if descriptionLines.isEmpty { fields.append("description") }
+                var issue: [String: Any] = [
+                    "page": page, "crop": crop, "reason": "Could not read: " + fields.joined(separator: ", "),
+                ]
+                issue["day"] = day
+                result.issues.append(issue)
                 continue
             }
-            let (description, party) = narration(descriptionLines, indus: indus)
-            let sourceGlyphs = rowLines.flatMap(\.glyphs)
-            let top = min(bounds.height * scale, (line.glyphs.map { $0.box.maxY }.max() ?? line.y) + 3)
-            let bottom = max(0, (sourceGlyphs.map { $0.box.minY }.min() ?? line.y) - 3)
-            let left: CGFloat = indus ? 36 : 10
-            let right: CGFloat = indus ? 713 : 530
-            rows.append(["day": day, "amount": amountValue, "party": party, "description": description,
-                         "page": page, "crop": [bounds.minX + left / scale, bounds.minY + bottom / scale,
-                                                  (right - left) / scale, (top - bottom) / scale]])
+            let (description, party) = narration(descriptionLines, bank: bank)
+            result.rows.append(["day": day, "amount": amountValue, "party": party, "description": description,
+                                "page": page, "crop": crop])
         }
-        return (rows, skipped)
+        return result
     }
 }
 
@@ -331,8 +437,7 @@ private final class Vault {
     }
 
     func saveEnabledBanks(_ banks: [String]) throws {
-        let supported: Set<String> = ["saras", "indus"]
-        guard !banks.isEmpty, banks.allSatisfy({ supported.contains($0) }) else {
+        guard !banks.isEmpty, banks.allSatisfy({ StatementBank(rawValue: $0) != nil }) else {
             throw StatementFailure("Choose at least one supported bank.")
         }
         let path = try directory().appendingPathComponent(".bank-settings.json")
@@ -421,12 +526,33 @@ private final class Vault {
         return record
     }
 
+    func refreshReview(_ id: String) throws -> [String: Any] {
+        let folder = try find(id)
+        let index = folder.appendingPathComponent("statement.json")
+        let pdf = folder.appendingPathComponent("source.pdf")
+        guard let old = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [String: Any],
+              let bank = old["bank"] as? String, let name = old["filename"] as? String,
+              let document = PDFDocument(url: pdf), !document.isLocked else {
+            throw StatementFailure("The saved statement is unavailable.")
+        }
+        var record = try Parser.parse(document, bank: bank)
+        record["id"] = id
+        record["bank"] = bank
+        record["filename"] = name
+        try JSONSerialization.data(withJSONObject: record).write(to: index, options: [.atomic, .completeFileProtection])
+        return record
+    }
+
     func crop(_ id: String, index: Int, rect: [Double]) throws -> Data {
-        guard rect.count == 4, rect.allSatisfy(\.isFinite),
+        guard (rect.isEmpty || rect.count == 4), rect.allSatisfy(\.isFinite),
               let document = try PDFDocument(url: find(id).appendingPathComponent("source.pdf")),
               let page = document.page(at: index) else {
             throw StatementFailure("The original transaction is unavailable.")
         }
+        if rect.isEmpty, let image = page.thumbnail(of: CGSize(width: 1600, height: 2000), for: .cropBox).pngData() {
+            return image
+        }
+        guard rect.count == 4 else { throw StatementFailure("The page could not be rendered.") }
         let clip = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
             .intersection(page.bounds(for: .cropBox))
         guard !clip.isEmpty else { throw StatementFailure("The source row has no visible area.") }
@@ -481,6 +607,8 @@ private final class Vault {
                     case "remove":
                         try self.vault.fm.removeItem(at: self.vault.find(args["id"] as? String ?? ""))
                         value = nil
+                    case "refreshReview":
+                        value = try self.vault.refreshReview(args["id"] as? String ?? "")
                     case "crop":
                         let data = try self.vault.crop(args["id"] as? String ?? "",
                             index: args["page"] as? Int ?? -1, rect: args["crop"] as? [Double] ?? [])
@@ -498,7 +626,7 @@ private final class Vault {
     }
 
     private func pickPDF(bank: String?, reply: @escaping FlutterResult) {
-        guard let bank, ["saras", "indus"].contains(bank), pendingImport == nil,
+        guard let bank, StatementBank(rawValue: bank) != nil, pendingImport == nil,
               let root = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
                 .filter({ $0.activationState == .foregroundActive }).flatMap(\.windows)
                 .first(where: { $0.isKeyWindow })?.rootViewController else {
