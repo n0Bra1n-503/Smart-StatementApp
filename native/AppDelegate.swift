@@ -323,6 +323,22 @@ private final class Vault {
         return root
     }
 
+    func enabledBanks() throws -> [String]? {
+        let path = try directory().appendingPathComponent(".bank-settings.json")
+        guard fm.fileExists(atPath: path.path) else { return nil }
+        let banks = try JSONDecoder().decode([String].self, from: Data(contentsOf: path))
+        return banks.isEmpty ? nil : banks
+    }
+
+    func saveEnabledBanks(_ banks: [String]) throws {
+        let supported: Set<String> = ["saras", "indus"]
+        guard !banks.isEmpty, banks.allSatisfy({ supported.contains($0) }) else {
+            throw StatementFailure("Choose at least one supported bank.")
+        }
+        let path = try directory().appendingPathComponent(".bank-settings.json")
+        try JSONEncoder().encode(banks).write(to: path, options: [.atomic, .completeFileProtection])
+    }
+
     func list() throws -> [[String: Any]] {
         try fm.contentsOfDirectory(at: directory(), includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
             .filter { isID($0.lastPathComponent) }
@@ -458,6 +474,10 @@ private final class Vault {
                     let value: Any?
                     switch call.method {
                     case "list": value = try self.vault.list()
+                    case "enabledBanks": value = try self.vault.enabledBanks()
+                    case "saveEnabledBanks":
+                        try self.vault.saveEnabledBanks(call.arguments as? [String] ?? [])
+                        value = nil
                     case "remove":
                         try self.vault.fm.removeItem(at: self.vault.find(args["id"] as? String ?? ""))
                         value = nil

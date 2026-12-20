@@ -15,6 +15,10 @@ flutter run -d <device-id>
 
 The setup script generates the Flutter iOS runner and installs the native bridge from `native/AppDelegate.swift`. Run setup again after editing the bridge. To use a physical iPhone, open `ios/Runner.xcworkspace` in Xcode, choose a signing team for Runner, and use a unique bundle identifier. Enable Developer Mode on the phone when prompted.
 
+## First launch and settings
+
+The welcome screens explain PDF extraction and OCR limitations. Choose one or both supported banks to open the register. Use **Settings** to change the selection later. Disabled banks are hidden from the register and import controls. Their saved statements stay on the device.
+
 ## Import and review
 
 1. In the app, tap **Add Saraswat** or **Add IndusInd** to open the iOS Files picker.

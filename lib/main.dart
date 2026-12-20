@@ -4,6 +4,8 @@ import 'dart:ui' show FontFeature;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+part 'onboarding.dart';
+
 const local = MethodChannel('smartstatement/local');
 const ink = Color(0xff142b32);
 const green = Color(0xff176547);
@@ -166,6 +168,8 @@ class _RegisterState extends State<Register> {
   final search = TextEditingController();
   RegisterFilter filter = const RegisterFilter();
   int destination = 0;
+  Set<Bank>? enabledBanks;
+  bool readPreferences = false;
   bool busy = true;
   String? loadError;
 
@@ -191,6 +195,14 @@ class _RegisterState extends State<Register> {
   Future<void> load() async {
     setState(() { busy = true; loadError = null; });
     try {
+      final banks = await local.invokeListMethod<String>('enabledBanks');
+      if (!mounted) return;
+      setState(() {
+        readPreferences = true;
+        enabledBanks = banks == null
+            ? null
+            : Bank.values.where((bank) => banks.contains(bank.name)).toSet();
+      });
       final records = await local.invokeListMethod<Map<Object?, Object?>>('list') ?? [];
       if (mounted) setState(() => statements = records.map(Statement.new).toList());
     } catch (error) {
@@ -198,6 +210,32 @@ class _RegisterState extends State<Register> {
     } finally {
       if (mounted) setState(() => busy = false);
     }
+  }
+
+  Future<void> saveBanks(Set<Bank> banks) async {
+    await local.invokeMethod<void>('saveEnabledBanks', [
+      for (final bank in Bank.values)
+        if (banks.contains(bank)) bank.name,
+    ]);
+    if (!mounted) return;
+    setState(() {
+      enabledBanks = Set.unmodifiable(banks);
+      if (filter.bank != null && !banks.contains(filter.bank)) {
+        filter = const RegisterFilter();
+      }
+    });
+  }
+
+  void openSettings() {
+    final banks = enabledBanks;
+    if (banks == null) return;
+    Navigator.push(context, MaterialPageRoute<void>(
+      builder: (_) => BankSettings(
+        initial: banks,
+        onSave: saveBanks,
+        errorText: errorText,
+      ),
+    ));
   }
 
   Future<void> add(Bank bank) async {
@@ -272,7 +310,7 @@ class _RegisterState extends State<Register> {
       isScrollControlled: true,
       showDragHandle: true,
       useSafeArea: true,
-      builder: (_) => FilterEditor(initial: filter, parties: parties),
+      builder: (_) => FilterEditor(initial: filter, parties: parties, banks: enabledBanks ?? {}),
     );
     if (value != null && mounted) setState(() => filter = value);
   }
@@ -286,7 +324,14 @@ class _RegisterState extends State<Register> {
 
   @override
   Widget build(BuildContext context) {
-    final all = statements.expand((statement) => statement.entries).toList()
+    if (readPreferences && enabledBanks == null && !busy) {
+      return WelcomeFlow(onSave: saveBanks, errorText: errorText);
+    }
+    final banks = enabledBanks ?? const <Bank>{};
+    final all = statements
+        .where((statement) => banks.contains(statement.bank))
+        .expand((statement) => statement.entries)
+        .toList()
       ..sort((a, b) => b.day.compareTo(a.day));
     final parties = all.map((row) => row.party.toUpperCase()).toSet().toList()
       ..sort();
@@ -315,6 +360,11 @@ class _RegisterState extends State<Register> {
               icon: const Icon(Icons.print_outlined),
               onPressed: busy || rows.isEmpty ? null : () => printRows(rows),
             ),
+          IconButton(
+            tooltip: 'Settings',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: enabledBanks == null || busy ? null : openSettings,
+          ),
           const SizedBox(width: 8),
         ],
       ),
@@ -468,7 +518,7 @@ class _RegisterState extends State<Register> {
         const Text('Choose a bank, then select a PDF under On My iPhone in Files.',
           style: TextStyle(color: muted)),
         const SizedBox(height: 16),
-        for (final bank in Bank.values)
+        for (final bank in Bank.values.where((bank) => enabledBanks?.contains(bank) == true))
           Padding(
             padding: const EdgeInsets.only(bottom: 9),
             child: SurfaceCard(
@@ -523,6 +573,8 @@ class _RegisterState extends State<Register> {
                     Text('${dateLabel(statement.from)} – ${dateLabel(statement.to)}'),
                     Text('${statement.records.length} transactions'
                       '${statement.suppliedPeriod ? '' : ' · dates from transactions'}'),
+                    if (enabledBanks?.contains(statement.bank) == false)
+                      const Text('Hidden from register', style: TextStyle(color: muted)),
                     if (statement.importNotes.isNotEmpty)
                       Text(statement.importNotes, style: const TextStyle(color: Color(0xff82431e))),
                   ]),
@@ -764,9 +816,10 @@ class _SourceRowState extends State<SourceRow> {
 }
 
 class FilterEditor extends StatefulWidget {
-  const FilterEditor({super.key, required this.initial, required this.parties});
+  const FilterEditor({super.key, required this.initial, required this.parties, required this.banks});
   final RegisterFilter initial;
   final List<String> parties;
+  final Set<Bank> banks;
   @override
   State<FilterEditor> createState() => _FilterEditorState();
 }
@@ -822,7 +875,7 @@ class _FilterEditorState extends State<FilterEditor> {
           initialValue: bank, decoration: const InputDecoration(labelText: 'Bank'),
           items: [
             const DropdownMenuItem(child: Text('All banks')),
-            for (final value in Bank.values) DropdownMenuItem(value: value, child: Text(value.label)),
+            for (final value in Bank.values.where(widget.banks.contains)) DropdownMenuItem(value: value, child: Text(value.label)),
           ],
           onChanged: (value) => setState(() => bank = value),
         ),
