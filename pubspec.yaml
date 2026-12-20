@@ -1,0 +1,11 @@
+name: smart_statement
+description: An offline statement register for iPhone.
+publish_to: none
+version: 1.0.0+1
+environment:
+  sdk: ^3.11.0
+dependencies:
+  flutter:
+    sdk: flutter
+flutter:
+  uses-material-design: true
