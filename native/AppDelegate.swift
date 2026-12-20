@@ -75,6 +75,7 @@ private enum StatementBank: String, CaseIterable {
 private struct RowResult {
     var rows: [[String: Any]] = []
     var issues: [[String: Any]] = []
+    var usedAmountOCR = false
 }
 
 private enum Parser {
@@ -240,7 +241,9 @@ private enum Parser {
             let scale = bank.width / bounds.width
             var pageLines = lines(page, bounds: bounds, scale: scale)
             if index == 0 && wrongBank(pageLines, bank: bank) { throw wrongBankError() }
-            var parsed = parseRows(pageLines, page: index, bounds: bounds, scale: scale, bank: bank)
+            var parsed = parseRows(pageLines, page: index, bounds: bounds, scale: scale, bank: bank,
+                                   sourcePage: page)
+            var usedOCR = parsed.usedAmountOCR
             if parsed.rows.isEmpty && !isNonTransactionPage(pageLines),
                let scanned = try? recognizedLines(page, bounds: bounds, scale: scale) {
                 if index == 0 && wrongBank(scanned, bank: bank) { throw wrongBankError() }
@@ -248,9 +251,10 @@ private enum Parser {
                 if !scannedRows.rows.isEmpty || scannedRows.issues.count > parsed.issues.count {
                     pageLines = scanned
                     parsed = scannedRows
-                    ocrPages += 1
+                    usedOCR = true
                 }
             }
+            if usedOCR { ocrPages += 1 }
             if parsed.rows.isEmpty && parsed.issues.isEmpty && !isNonTransactionPage(pageLines) {
                 issues.append(pageIssue(index))
             }
@@ -332,20 +336,98 @@ private enum Parser {
         ["page": index, "reason": "Could not locate individual transaction rows on this page."]
     }
 
-    private static func splitAmount(_ lines: [Line], debit: Range<CGFloat>, credit: Range<CGFloat>) -> Int? {
+    private static let indusDebit: Range<CGFloat> = 528..<621
+    private static let indusCredit: Range<CGFloat> = 621..<713
+
+    private static func cellAmount(_ cells: [String], normalizeSpacing: Bool) -> Int? {
         let blank: Set<String> = ["", "-", "–", "—", "−"]
-        let withdrawals = lines.map { $0.column(debit.lowerBound, debit.upperBound) }.filter { !blank.contains($0) }
-        let deposits = lines.map { $0.column(credit.lowerBound, credit.upperBound) }.filter { !blank.contains($0) }
-        guard withdrawals.count <= 1, deposits.count <= 1,
-              let withdrawn = amount(withdrawals.first ?? "0"),
-              let deposited = amount(deposits.first ?? "0"),
-              withdrawn >= 0, deposited >= 0,
-              (withdrawn > 0) != (deposited > 0) else { return nil }
-        return deposited - withdrawn
+        let values = cells.map { text in
+            text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !blank.contains($0) }
+        guard values.count <= 1 else { return nil }
+        guard let value = values.first else { return 0 }
+        if let parsed = amount(value) { return parsed }
+        guard normalizeSpacing else { return nil }
+
+        // A PDF may place the separator in its own text fragment.
+        let joined = value.replacingOccurrences(of: #"\s*([,.])\s*"#, with: "$1", options: .regularExpression)
+        if let parsed = amount(joined) { return parsed }
+        // Accept spaces used as thousands separators, without joining arbitrary numbers.
+        guard joined.range(of: #"^[+-]?[0-9]{1,3}(?: [0-9]{3})+\.[0-9]{2}$"#,
+                           options: .regularExpression) != nil else { return nil }
+        return amount(joined.replacingOccurrences(of: " ", with: ""))
     }
 
-    private static func parseRows(_ lines: [Line], page: Int, bounds: CGRect, scale: CGFloat, bank: StatementBank)
-        -> RowResult {
+    private static func cellTexts(_ lines: [Line], column: Range<CGFloat>) -> [String] {
+        lines.map { $0.column(column.lowerBound, column.upperBound) }
+    }
+
+    private static func signedAmount(withdrawal: Int?, deposit: Int?) -> Int? {
+        guard let withdrawal, let deposit, withdrawal >= 0, deposit >= 0,
+              (withdrawal > 0) != (deposit > 0) else { return nil }
+        return deposit - withdrawal
+    }
+
+    private static func splitAmount(_ lines: [Line], debit: Range<CGFloat>, credit: Range<CGFloat>) -> Int? {
+        signedAmount(
+            withdrawal: cellAmount(cellTexts(lines, column: debit), normalizeSpacing: false),
+            deposit: cellAmount(cellTexts(lines, column: credit), normalizeSpacing: false)
+        )
+    }
+
+    private static func indusAmount(
+        _ lines: [Line], source: PDFPage?, row: CGRect, bounds: CGRect, scale: CGFloat
+    ) -> (value: Int?, usedOCR: Bool) {
+        let withdrawal = cellAmount(cellTexts(lines, column: indusDebit), normalizeSpacing: true)
+        let deposit = cellAmount(cellTexts(lines, column: indusCredit), normalizeSpacing: true)
+        if let value = signedAmount(withdrawal: withdrawal, deposit: deposit) {
+            return (value, false)
+        }
+        guard let source, !row.isEmpty, !((withdrawal ?? 0) > 0 && (deposit ?? 0) > 0) else {
+            return (nil, false)
+        }
+
+        func region(_ column: Range<CGFloat>) -> CGRect {
+            CGRect(x: bounds.minX + column.lowerBound / scale, y: row.minY,
+                   width: (column.upperBound - column.lowerBound) / scale, height: row.height)
+        }
+
+        // A recovered reading must agree with any positive amount the text layer already read.
+        func recovered(_ debit: Int?, _ credit: Int?) -> Int? {
+            if let withdrawal, withdrawal > 0, debit != withdrawal { return nil }
+            if let deposit, deposit > 0, credit != deposit { return nil }
+            return signedAmount(withdrawal: debit, deposit: credit)
+        }
+
+        let selectedDebit = source.selection(for: region(indusDebit))?.string ?? ""
+        let selectedCredit = source.selection(for: region(indusCredit))?.string ?? ""
+        if let value = recovered(
+            cellAmount([selectedDebit], normalizeSpacing: true),
+            cellAmount([selectedCredit], normalizeSpacing: true)
+        ) {
+            return (value, false)
+        }
+
+        // OCR only the two transaction cells. The cheque and balance columns stay outside this image.
+        let boundsOfAmounts = region(indusDebit.lowerBound..<indusCredit.upperBound)
+        guard let scanned = try? recognizedLines(source, bounds: boundsOfAmounts, scale: scale) else {
+            return (nil, false)
+        }
+        let divider = indusCredit.lowerBound - indusDebit.lowerBound
+        let scanDebit = cellAmount(cellTexts(scanned, column: 0..<divider), normalizeSpacing: true)
+        let scanCredit = cellAmount(
+            cellTexts(scanned, column: divider..<(indusCredit.upperBound - indusDebit.lowerBound)),
+            normalizeSpacing: true
+        )
+        let value = recovered(scanDebit, scanCredit)
+        return (value, value != nil)
+    }
+
+    private static func parseRows(
+        _ lines: [Line], page: Int, bounds: CGRect, scale: CGFloat, bank: StatementBank,
+        sourcePage: PDFPage? = nil
+    ) -> RowResult {
         let dateColumn = bank.dateColumn
         let cropColumn = bank.cropColumn
         let table = lines.filter { $0.y > (bank == .indus ? 26 : 31) }
@@ -360,7 +442,7 @@ private enum Parser {
         for (number, start) in starts.enumerated() {
             let line = table[start]
             let end = number + 1 < starts.count ? starts[number + 1] : table.count
-            let amountValue: Int?
+            var amountValue: Int? = nil
             let descriptionLines: [String]
             let rowLines: [Line]
             switch bank {
@@ -373,7 +455,6 @@ private enum Parser {
                 descriptionLines = rowLines.map { $0.column(130, 318.5) }.filter { !$0.isEmpty }
             case .indus:
                 rowLines = Array(table[start..<end].prefix { line.y - $0.y < 82 })
-                amountValue = splitAmount([line], debit: 528..<621, credit: 621..<713)
                 descriptionLines = rowLines.map { $0.column(120, 367) }.filter { !$0.isEmpty }
             case .saras:
                 rowLines = Array(table[start..<end].prefix { line.y - $0.y < 76 })
@@ -387,6 +468,14 @@ private enum Parser {
             let crop = [bounds.minX + cropColumn.lowerBound / scale, bounds.minY + bottom / scale,
                         (cropColumn.upperBound - cropColumn.lowerBound) / scale, (top - bottom) / scale]
             let day = date(line.column(dateColumn.lowerBound, dateColumn.upperBound), yearFirst: bank == .indus)
+            if bank == .indus {
+                let row = CGRect(x: crop[0], y: crop[1], width: crop[2], height: crop[3])
+                let recovered = indusAmount(
+                    rowLines, source: day == nil ? nil : sourcePage, row: row, bounds: bounds, scale: scale
+                )
+                amountValue = recovered.value
+                result.usedAmountOCR = result.usedAmountOCR || recovered.usedOCR
+            }
             guard !descriptionLines.isEmpty, let amountValue, let day else {
                 var fields: [String] = []
                 if day == nil { fields.append("date") }

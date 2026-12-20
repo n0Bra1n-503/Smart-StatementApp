@@ -69,18 +69,20 @@ class _StatementReviewState extends State<StatementReview> {
                 Text(statement.bank.label, style: Theme.of(context).textTheme.headlineSmall),
                 Text(statement.filename, style: const TextStyle(color: muted)),
                 const SizedBox(height: 12),
-                if (items == null) ...[
-                  const Text('Rescan the saved PDF to locate the unreadable areas. This also updates the extracted transactions.'),
+                if (items == null)
+                  const Text('Rescan the saved PDF to locate the unreadable areas.')
+                else if (items.isEmpty)
+                  const Text('No unreadable entries were found on the rescan.')
+                else
+                  const Text('Open an item to see it in the original PDF. These entries are excluded from the register totals.'),
+                if (items == null || items.isNotEmpty) ...[
                   const SizedBox(height: 12),
-                  FilledButton.icon(
+                  OutlinedButton.icon(
                     onPressed: busy ? null : refresh,
                     icon: const Icon(Icons.refresh),
                     label: const Text('Rescan saved PDF'),
                   ),
-                ] else if (items.isEmpty)
-                  const Text('No unreadable entries were found on the rescan.')
-                else
-                  const Text('Open an item to see it in the original PDF. These entries are excluded from the register totals.'),
+                ],
                 if (busy) const ImportProgress(label: 'Reviewing the PDF on device…'),
                 if (failure != null) Text(failure!, style: const TextStyle(color: red)),
                 const SizedBox(height: 16),
