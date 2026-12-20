@@ -3,6 +3,7 @@ import Flutter
 import PDFKit
 import UIKit
 import UniformTypeIdentifiers
+import Vision
 
 private struct StatementFailure: LocalizedError {
     let errorDescription: String?
@@ -36,7 +37,7 @@ private struct Line {
 }
 
 private enum Parser {
-    static func lines(_ page: PDFPage) -> [Line] {
+    static func lines(_ page: PDFPage, bounds: CGRect, scale: CGFloat) -> [Line] {
         guard let text = page.string else { return [] }
         let units = text as NSString
         var glyphs: [Glyph] = []
@@ -45,8 +46,53 @@ private enum Parser {
             if char.rangeOfCharacter(from: .newlines) != nil { continue }
             let box = page.characterBounds(at: index)
             if box.isEmpty || box.isInfinite { continue }
-            glyphs.append(Glyph(text: char, box: box))
+            let normalized = box.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+                .applying(CGAffineTransform(scaleX: scale, y: scale))
+            glyphs.append(Glyph(text: char, box: normalized))
         }
+        return groupLines(glyphs)
+    }
+
+    static func recognizedLines(_ page: PDFPage, bounds: CGRect, scale: CGFloat) throws -> [Line] {
+        guard let source = page.pageRef else { return [] }
+        let longestSide = max(bounds.width, bounds.height)
+        let rasterScale = min(3.5, 3200 / longestSide)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = rasterScale
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: bounds.size, format: format)
+        let image = renderer.image { rendering in
+            let context = rendering.cgContext
+            context.setFillColor(UIColor.white.cgColor)
+            context.fill(CGRect(origin: .zero, size: bounds.size))
+            context.translateBy(x: -bounds.minX, y: bounds.maxY)
+            context.scaleBy(x: 1, y: -1)
+            context.drawPDFPage(source)
+        }
+        guard let cgImage = image.cgImage else { return [] }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
+        let tokens = try NSRegularExpression(pattern: #"\S+"#)
+        var glyphs: [Glyph] = []
+        for observation in request.results ?? [] {
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            let text = candidate.string
+            let matches = tokens.matches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text))
+            for match in matches {
+                guard let range = Range(match.range, in: text),
+                      let boundsOfWord = try? candidate.boundingBox(for: range) else { continue }
+                let word = boundsOfWord.boundingBox
+                let box = word.applying(CGAffineTransform(scaleX: bounds.width * scale, y: bounds.height * scale))
+                glyphs.append(Glyph(text: String(text[range]), box: box))
+            }
+        }
+        return groupLines(glyphs)
+    }
+
+    private static func groupLines(_ glyphs: [Glyph]) -> [Line] {
         var result: [Line] = []
         for glyph in glyphs.sorted(by: { $0.box.midY > $1.box.midY }) {
             if let last = result.indices.last, abs(result[last].y - glyph.box.midY) < 3.5 {
@@ -59,13 +105,18 @@ private enum Parser {
     }
 
     static func date(_ text: String, yearFirst: Bool) -> String? {
-        let pattern = yearFirst ? #"^\d{4}[/.-]\d{1,2}[/.-]\d{1,2}$"# :
-                                  #"^\d{1,2}[/.-]\d{1,2}[/.-]\d{4}$"#
-        guard text.range(of: pattern, options: .regularExpression) != nil else { return nil }
-        let values = text.split(whereSeparator: { "/.-".contains($0) }).compactMap { Int($0) }
-        let year = yearFirst ? values[0] : values[2]
+        let compact = text.replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+        let isoPattern = #"^[0-9]{4}[/.-][0-9]{1,2}[/.-][0-9]{1,2}$"#
+        let dayPattern = #"^[0-9]{1,2}[/.-][0-9]{1,2}[/.-][0-9]{4}$"#
+        let isISO = compact.range(of: isoPattern, options: .regularExpression) != nil
+        guard (yearFirst && isISO) || compact.range(of: dayPattern, options: .regularExpression) != nil else {
+            return nil
+        }
+        let values = compact.split(whereSeparator: { "/.-".contains($0) }).compactMap { Int($0) }
+        guard values.count == 3 else { return nil }
+        let year = isISO ? values[0] : values[2]
         let month = values[1]
-        let day = yearFirst ? values[2] : values[0]
+        let day = isISO ? values[2] : values[0]
         let iso = String(format: "%04d-%02d-%02d", year, month, day)
         let format = DateFormatter()
         format.locale = Locale(identifier: "en_US_POSIX")
@@ -79,7 +130,8 @@ private enum Parser {
         let value = input.replacingOccurrences(of: ",", with: "")
             .replacingOccurrences(of: "−", with: "-").replacingOccurrences(of: "₹", with: "")
             .trimmingCharacters(in: .whitespaces)
-        guard value.range(of: #"^[+-]?\d{1,13}(\.\d{1,2})?$"#, options: .regularExpression) != nil else {
+            .replacingOccurrences(of: #"^([+-])\s+"#, with: "$1", options: .regularExpression)
+        guard value.range(of: #"^[+-]?[0-9]{1,13}(\.[0-9]{1,2})?$"#, options: .regularExpression) != nil else {
             return nil
         }
         let parts = value.split(separator: ".")
@@ -127,23 +179,41 @@ private enum Parser {
         var skipped = 0
         var from: String?
         var to: String?
-        var recognized = false
+        var ocrPages = 0
+        var unreadablePages = 0
         for index in 0..<document.pageCount {
-            guard let page = document.page(at: index) else { continue }
+            guard let page = document.page(at: index) else {
+                unreadablePages += 1
+                continue
+            }
             let bounds = page.bounds(for: .cropBox)
-            guard page.rotation == 0, abs(bounds.width - (indus ? 842 : 782)) < 4 else {
-                throw StatementFailure("This PDF uses a different page layout from the supported statement.")
+            guard page.rotation == 0, !bounds.isEmpty, !bounds.isInfinite else {
+                unreadablePages += 1
+                continue
             }
-            let pageLines = lines(page)
-            let header = pageLines.firstIndex {
-                let line = $0.text.lowercased()
-                return indus ? line.contains("particulars") && line.contains("withdrawal") && line.contains("deposit") :
-                    line.contains("instrument id") && line.contains("amount") && line.contains("balance")
+            let scale: CGFloat = (indus ? 842 : 782) / bounds.width
+            let nativeLines = lines(page, bounds: bounds, scale: scale)
+            if index == 0 && wrongBank(nativeLines, indus: indus) {
+                throw StatementFailure("This PDF appears to be from the other bank. Use that bank’s Add button.")
             }
-            if header != nil { recognized = true }
-            if index == 0 && !recognized {
-                throw StatementFailure("The PDF does not match the selected bank format or has no selectable text.")
+            var pageLines = nativeLines
+            var pageRows = parseRows(pageLines, page: index, bounds: bounds, scale: scale, indus: indus)
+            if pageRows.rows.isEmpty {
+                if let scanned = try? recognizedLines(page, bounds: bounds, scale: scale) {
+                    if index == 0 && wrongBank(scanned, indus: indus) {
+                        throw StatementFailure("This PDF appears to be from the other bank. Use that bank’s Add button.")
+                    }
+                    let scannedRows = parseRows(scanned, page: index, bounds: bounds, scale: scale, indus: indus)
+                    if !scannedRows.rows.isEmpty {
+                        ocrPages += 1
+                        pageLines = scanned
+                        pageRows = scannedRows
+                    }
+                }
             }
+            if pageRows.rows.isEmpty { unreadablePages += 1 }
+            rows.append(contentsOf: pageRows.rows)
+            skipped += pageRows.skipped
             for line in pageLines {
                 let text = line.text
                 if indus, let colon = text.firstIndex(of: ":"), text.lowercased().contains("period") {
@@ -162,52 +232,72 @@ private enum Parser {
                     to = date(line.column(582, 685), yearFirst: false)
                 }
             }
-            let table = Array(pageLines.dropFirst(header.map { $0 + 1 } ?? 0))
-                .filter { $0.y > bounds.minY + (indus ? 26 : 31) }
-            let dateRight: CGFloat = indus ? 120 : 124
-            let starts = table.indices.filter {
-                date(table[$0].column(0, dateRight), yearFirst: indus) != nil
-            }
-            for (number, start) in starts.enumerated() {
-                let line = table[start]
-                let end = number + 1 < starts.count ? starts[number + 1] : table.count
-                let amountValue: Int?
-                let descriptionLines: [String]
-                let rowLines = Array(table[start..<end])
-                if indus {
-                    let debit = amount(line.column(528, 621))
-                    let credit = amount(line.column(621, 713))
-                    let withdrawal = line.column(528, 621)
-                    let deposit = line.column(621, 713)
-                    let blank: Set<String> = ["", "-", "–"]
-                    let valid = (debit != nil || blank.contains(withdrawal)) &&
-                        (credit != nil || blank.contains(deposit)) &&
-                        (debit ?? 0) >= 0 && (credit ?? 0) >= 0
-                    amountValue = valid && ((debit ?? 0) > 0) != ((credit ?? 0) > 0) ?
-                        (credit ?? 0) - (debit ?? 0) : nil
-                    descriptionLines = rowLines.map { $0.column(120, 367) }.filter { !$0.isEmpty }
-                } else {
-                    amountValue = amount(line.column(360, 530))
-                    descriptionLines = rowLines.dropFirst().map { $0.column(10, 255) }.filter { !$0.isEmpty }
-                }
-                guard let amountValue, let day = date(line.column(0, dateRight), yearFirst: indus) else {
-                    skipped += 1
-                    continue
-                }
-                let (description, party) = narration(descriptionLines, indus: indus)
-                let sourceGlyphs = rowLines.flatMap(\.glyphs)
-                let top = min(bounds.maxY, (line.glyphs.map { $0.box.maxY }.max() ?? line.y) + 3)
-                let bottom = max(bounds.minY, (sourceGlyphs.map { $0.box.minY }.min() ?? line.y) - 3)
-                let left: CGFloat = indus ? 36 : 10
-                let right: CGFloat = indus ? 713 : 530
-                rows.append(["day": day, "amount": amountValue, "party": party, "description": description,
-                             "page": index, "crop": [left, bottom, right - left, top - bottom]])
-            }
         }
-        guard !rows.isEmpty else { throw StatementFailure("No transactions could be read from this PDF.") }
+        guard !rows.isEmpty else {
+            let label = indus ? "IndusInd" : "Saraswat"
+            throw StatementFailure("No dated transactions with readable amounts were found for \(label). Check that you selected the right bank. This export may use a different layout.")
+        }
         let dates = rows.compactMap { $0["day"] as? String }.sorted()
         return ["rows": rows, "from": from ?? dates.first!, "to": to ?? dates.last!,
-                "periodFromHeader": from != nil && to != nil, "skipped": skipped]
+                "periodFromHeader": from != nil && to != nil, "skipped": skipped,
+                "ocrPages": ocrPages, "unreadablePages": unreadablePages]
+    }
+
+    private static func wrongBank(_ lines: [Line], indus: Bool) -> Bool {
+        let heading = lines.prefix {
+            date($0.column(0, 124), yearFirst: true) == nil
+        }
+        let body = heading.map(\.text).joined(separator: " ").lowercased()
+        if body.contains("saraswat") && body.contains("indusind") { return false }
+        return indus ? body.contains("saraswat bank") : body.contains("indusind bank")
+    }
+
+    private static func parseRows(_ lines: [Line], page: Int, bounds: CGRect, scale: CGFloat, indus: Bool)
+        -> (rows: [[String: Any]], skipped: Int) {
+        let dateRight: CGFloat = indus ? 120 : 124
+        let table = lines.filter { $0.y > (indus ? 26 : 31) }
+        let starts = table.indices.filter {
+            date(table[$0].column(0, dateRight), yearFirst: indus) != nil
+        }
+        var rows: [[String: Any]] = []
+        var skipped = 0
+        for (number, start) in starts.enumerated() {
+            let line = table[start]
+            let end = number + 1 < starts.count ? starts[number + 1] : table.count
+            let amountValue: Int?
+            let descriptionLines: [String]
+            let rowLines = table[start..<end].prefix { line.y - $0.y < (indus ? 82 : 76) }
+            if indus {
+                let debit = amount(line.column(528, 621))
+                let credit = amount(line.column(621, 713))
+                let withdrawal = line.column(528, 621)
+                let deposit = line.column(621, 713)
+                let blank: Set<String> = ["", "-", "–"]
+                let valid = (debit != nil || blank.contains(withdrawal)) &&
+                    (credit != nil || blank.contains(deposit)) &&
+                    (debit ?? 0) >= 0 && (credit ?? 0) >= 0
+                amountValue = valid && ((debit ?? 0) > 0) != ((credit ?? 0) > 0) ?
+                    (credit ?? 0) - (debit ?? 0) : nil
+                descriptionLines = rowLines.map { $0.column(120, 367) }.filter { !$0.isEmpty }
+            } else {
+                amountValue = amount(line.column(360, 530))
+                descriptionLines = rowLines.dropFirst().map { $0.column(10, 255) }.filter { !$0.isEmpty }
+            }
+            guard !descriptionLines.isEmpty, let amountValue, let day = date(line.column(0, dateRight), yearFirst: indus) else {
+                skipped += 1
+                continue
+            }
+            let (description, party) = narration(descriptionLines, indus: indus)
+            let sourceGlyphs = rowLines.flatMap(\.glyphs)
+            let top = min(bounds.height * scale, (line.glyphs.map { $0.box.maxY }.max() ?? line.y) + 3)
+            let bottom = max(0, (sourceGlyphs.map { $0.box.minY }.min() ?? line.y) - 3)
+            let left: CGFloat = indus ? 36 : 10
+            let right: CGFloat = indus ? 713 : 530
+            rows.append(["day": day, "amount": amountValue, "party": party, "description": description,
+                         "page": page, "crop": [bounds.minX + left / scale, bounds.minY + bottom / scale,
+                                                  (right - left) / scale, (top - bottom) / scale]])
+        }
+        return (rows, skipped)
     }
 }
 

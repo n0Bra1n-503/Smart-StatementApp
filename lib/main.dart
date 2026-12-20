@@ -47,13 +47,21 @@ class Statement {
       to = DateTime.parse(data['to'] as String),
       suppliedPeriod = data['periodFromHeader'] as bool,
       skipped = data['skipped'] as int,
+      ocrPages = data['ocrPages'] as int? ?? 0,
+      unreadablePages = data['unreadablePages'] as int? ?? 0,
       records = (data['rows'] as List).cast<Map<Object?, Object?>>();
 
   final String id, filename;
   final Bank bank;
   final DateTime from, to;
   final bool suppliedPeriod;
-  final int skipped;
+  final int skipped, ocrPages, unreadablePages;
+
+  String get importNotes => [
+    if (skipped > 0) '$skipped unreadable rows',
+    if (unreadablePages > 0) '$unreadablePages pages without readable rows',
+    if (ocrPages > 0) 'Verify scanned amounts against the PDF',
+  ].join(' · ');
   final List<Map<Object?, Object?>> records;
 
   Iterable<Entry> get entries => records.map((row) => Entry(this, row));
@@ -175,7 +183,9 @@ class _RegisterState extends State<Register> {
       if (data == null || !mounted) return;
       final statement = Statement(data);
       setState(() => statements.add(statement));
-      notify('${statement.records.length} transactions imported${statement.skipped > 0 ? ' · ${statement.skipped} unreadable rows' : ''}');
+      notify(statement.importNotes.isEmpty
+          ? '${statement.records.length} transactions imported'
+          : '${statement.records.length} transactions imported · ${statement.importNotes}');
     } catch (error) {
       notify(errorText(error));
     } finally {
@@ -286,7 +296,7 @@ class _RegisterState extends State<Register> {
                       subtitle: Text(
                         '${dateLabel(statement.from)} – ${dateLabel(statement.to)}\n'
                         '${statement.records.length} rows${statement.suppliedPeriod ? '' : ' · dates from transactions'}'
-                        '${statement.skipped == 0 ? '' : ' · ${statement.skipped} unreadable'}',
+                        '${statement.importNotes.isEmpty ? '' : '\n${statement.importNotes}'}',
                       ),
                       trailing: IconButton(
                         tooltip: 'Remove statement', onPressed: busy ? null : () => remove(statement),

@@ -31,4 +31,4 @@ The app uses Apple's PDFKit and stores PDFs and extracted rows in its private Ap
 
 The same PDF cannot be imported twice. Different exports with overlapping transactions can show repeated entries. Remove a statement from the register using the trash button. The original PDF remains in its existing Files folder.
 
-This first version supports selectable-text PDFs in the supplied layouts. Wrapped names are reconstructed from the PDF, and name fragments cut off by the bank may be incomplete. Image-only scans, password-protected files, and different layouts are unsupported. Review extracted rows against the source before using the register for reconciliation.
+The parser is based on the supplied layouts and tries on-device Apple Vision text recognition when a page yields no transaction rows from the PDF text layer. Import cards flag unreadable rows or pages and identify when amounts need review after scanning. Other layouts, rotated pages, and password-protected PDFs may require a fresh export from the bank. Review extracted rows against the source before reconciliation.
