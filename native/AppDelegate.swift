@@ -241,12 +241,18 @@ private enum Parser {
             var pageLines = lines(page, bounds: bounds, scale: scale)
             if index == 0 && wrongBank(pageLines, bank: bank) { throw wrongBankError() }
             var parsed = parseRows(pageLines, page: index, bounds: bounds, scale: scale, bank: bank,
+                                   sourcePage: bank == .saras ? nil : page)
+            // Keep the original page-level OCR decision when the Saraswat glyphs cannot form any rows.
+            if bank == .saras && !parsed.rows.isEmpty {
+                parsed = parseRows(pageLines, page: index, bounds: bounds, scale: scale, bank: bank,
                                    sourcePage: page)
+            }
             var usedOCR = parsed.usedAmountOCR
             if parsed.rows.isEmpty && !isNonTransactionPage(pageLines),
                let scanned = try? recognizedLines(page, bounds: bounds, scale: scale) {
                 if index == 0 && wrongBank(scanned, bank: bank) { throw wrongBankError() }
-                let scannedRows = parseRows(scanned, page: index, bounds: bounds, scale: scale, bank: bank)
+                let scannedRows = parseRows(scanned, page: index, bounds: bounds, scale: scale, bank: bank,
+                                            sourcePage: bank == .saras ? page : nil)
                 if !scannedRows.rows.isEmpty || scannedRows.issues.count > parsed.issues.count {
                     pageLines = scanned
                     parsed = scannedRows
@@ -335,6 +341,7 @@ private enum Parser {
         ["page": index, "reason": "Could not locate individual transaction rows on this page."]
     }
 
+    static let sarasAmountColumn: Range<CGFloat> = 360..<530
     private static let indusDebit: Range<CGFloat> = 528..<621
     private static let indusCredit: Range<CGFloat> = 621..<713
 
@@ -422,7 +429,7 @@ private enum Parser {
 
     private static func amountReviewReason(_ bank: StatementBank, lines: [Line], anchor: Line) -> String {
         if bank == .saras {
-            return anchor.column(360, 530).isEmpty
+            return anchor.column(sarasAmountColumn.lowerBound, sarasAmountColumn.upperBound).isEmpty
                 ? "The PDF text layer did not provide a value in the amount column."
                 : "The text in the amount column could not be interpreted as a signed number."
         }
@@ -506,7 +513,7 @@ private enum Parser {
                 descriptionLines = rowLines.map { $0.column(120, 367) }.filter { !$0.isEmpty }
             case .saras:
                 rowLines = Array(table[start..<end].prefix { line.y - $0.y < 76 })
-                amountValue = amount(line.column(360, 530))
+                amountValue = amount(line.column(sarasAmountColumn.lowerBound, sarasAmountColumn.upperBound))
                 descriptionLines = rowLines.dropFirst().map { $0.column(10, 255) }.filter { !$0.isEmpty }
             }
 
@@ -516,8 +523,13 @@ private enum Parser {
             let crop = [bounds.minX + cropColumn.lowerBound / scale, bounds.minY + bottom / scale,
                         (cropColumn.upperBound - cropColumn.lowerBound) / scale, (top - bottom) / scale]
             let day = date(line.column(dateColumn.lowerBound, dateColumn.upperBound), yearFirst: bank == .indus)
-            if bank == .indus || bank == .axis {
-                let row = CGRect(x: crop[0], y: crop[1], width: crop[2], height: crop[3])
+            let row = CGRect(x: crop[0], y: crop[1], width: crop[2], height: crop[3])
+            if bank == .saras, let sourcePage, day != nil, !row.isEmpty {
+                // Even when Vision locates the row, the PDF may contain a clean signed amount.
+                let cell = cellRegion(sarasAmountColumn, row: row, bounds: bounds, scale: scale)
+                let selected = sourcePage.selection(for: cell)?.string ?? ""
+                amountValue = amount(selected) ?? amountValue
+            } else if bank == .indus || bank == .axis {
                 let recovered = bankAmount(
                     rowLines, source: day == nil ? nil : sourcePage, row: row, bounds: bounds, scale: scale, bank: bank
                 )
@@ -744,7 +756,7 @@ private final class Vault {
             throw StatementFailure("Choose a readable PDF without password protection.")
         }
         var record = try Parser.parse(document, bank: bank)
-        record["diagnosticsParserRevision"] = 2
+        record["diagnosticsParserRevision"] = 3
         record["id"] = id
         record["bank"] = bank
         record["filename"] = source.lastPathComponent
@@ -774,7 +786,7 @@ private final class Vault {
         guard rescannedCount >= previousCount else {
             throw StatementFailure("The rescan found \(rescannedCount) transactions. Your saved \(previousCount) transactions are still available.")
         }
-        record["diagnosticsParserRevision"] = 2
+        record["diagnosticsParserRevision"] = 3
         record["id"] = id
         record["bank"] = bank
         record["filename"] = name
@@ -787,7 +799,7 @@ private final class Vault {
             "reportVersion": 1,
             "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
             "appBuild": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
-            "diagnosticsParserRevision": 2,
+            "diagnosticsParserRevision": 3,
             "iosVersion": ProcessInfo.processInfo.operatingSystemVersionString,
         ]
         var archive = DiagnosticsZIP()
@@ -881,7 +893,7 @@ private final class Vault {
     ) -> [[String: Any]] {
         let columns: [(String, Range<CGFloat>)]
         switch bank {
-        case .saras: columns = [("amount", 360..<530)]
+        case .saras: columns = [("amount", Parser.sarasAmountColumn)]
         case .indus: columns = [("withdrawal", 528..<621), ("deposit", 621..<713)]
         case .axis: columns = [("debit", 318.5..<381.3), ("credit", 381.3..<444.1)]
         }
