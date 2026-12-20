@@ -2,6 +2,7 @@ import CryptoKit
 import Flutter
 import PDFKit
 import UIKit
+import UniformTypeIdentifiers
 
 private struct StatementFailure: LocalizedError {
     let errorDescription: String?
@@ -232,18 +233,6 @@ private final class Vault {
         return root
     }
 
-    func pdfNames() throws -> [String] {
-        try protect(inbox)
-        return try fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            .filter {
-                guard $0.pathExtension.lowercased() == "pdf",
-                      let info = try? $0.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
-                    return false
-                }
-                return info.isRegularFile == true && info.isSymbolicLink != true
-            }.map(\.lastPathComponent).sorted()
-    }
-
     func list() throws -> [[String: Any]] {
         try fm.contentsOfDirectory(at: directory(), includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
             .filter { isID($0.lastPathComponent) }
@@ -265,17 +254,46 @@ private final class Vault {
         return try directory().appendingPathComponent(id, isDirectory: true)
     }
 
-    func add(_ file: String, bank: String) throws -> [String: Any] {
-        guard ["saras", "indus"].contains(bank), try pdfNames().contains(file) else {
-            throw StatementFailure("This local PDF is unavailable. Copy it to the Smart Statement folder first.")
+    private func readLocalPDF(_ source: URL) throws -> Data {
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+
+        // Check the location before coordination so a cloud selection never
+        // triggers a provider download from this app.
+        try requireLocalLocation(source)
+        var coordinationError: NSError?
+        var read: Result<Data, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { url in
+            read = Result {
+                try self.requireLocalLocation(url)
+                let info = try url.resourceValues(forKeys: [
+                    .isRegularFileKey, .isSymbolicLinkKey, .isUbiquitousItemKey, .fileSizeKey,
+                ])
+                guard info.isRegularFile == true, info.isSymbolicLink != true, info.isUbiquitousItem != true else {
+                    throw StatementFailure("Choose a PDF saved under On My iPhone in Files.")
+                }
+                let size = info.fileSize ?? 0
+                guard size > 0 && size <= 30 * 1024 * 1024 else {
+                    throw StatementFailure("Choose a PDF up to 30 MB.")
+                }
+                return try Data(contentsOf: url)
+            }
         }
-        let source = inbox.appendingPathComponent(file)
-        try protect(source)
-        let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size > 0 && size <= 30 * 1024 * 1024 else {
-            throw StatementFailure("Choose a PDF up to 30 MB.")
+        if let coordinationError { throw coordinationError }
+        guard let read else { throw StatementFailure("The selected PDF could not be opened.") }
+        return try read.get()
+    }
+
+    private func requireLocalLocation(_ url: URL) throws {
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let localContainer = #"/Containers/(Data/Application/[A-Fa-f0-9-]+/Documents|Shared/AppGroup/[A-Fa-f0-9-]+/File Provider Storage)/"#
+        guard url.isFileURL, path.range(of: localContainer, options: .regularExpression) != nil else {
+            throw StatementFailure("Choose a PDF under On My iPhone in Files to import offline.")
         }
-        let bytes = try Data(contentsOf: source)
+    }
+
+    func add(_ source: URL, bank: String) throws -> [String: Any] {
+        let bytes = try readLocalPDF(source)
         let id = SHA256.hash(data: bytes).map { String(format: "%02x", Int($0)) }.joined()
         let target = try find(id)
         guard !fm.fileExists(atPath: target.path) else { throw StatementFailure("This PDF is already in your register.") }
@@ -285,7 +303,7 @@ private final class Vault {
         var record = try Parser.parse(document, bank: bank)
         record["id"] = id
         record["bank"] = bank
-        record["filename"] = file
+        record["filename"] = source.lastPathComponent
         let stage = try directory().appendingPathComponent(".import-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: stage, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: stage) }
@@ -324,10 +342,11 @@ private final class Vault {
 }
 
 @main
-@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate, UIDocumentPickerDelegate {
     private let queue = DispatchQueue(label: "smartstatement.local")
     private let vault = Vault()
     private var channel: FlutterMethodChannel?
+    private var pendingImport: (bank: String, reply: FlutterResult)?
 
     func didInitializeImplicitFlutterEngine(_ bridge: FlutterImplicitEngineBridge) {
         GeneratedPluginRegistrant.register(with: bridge.pluginRegistry)
@@ -340,14 +359,15 @@ private final class Vault {
                 return
             }
             let args = call.arguments as? [String: Any] ?? [:]
+            if call.method == "pickAndAdd" {
+                self.pickPDF(bank: args["bank"] as? String, reply: result)
+                return
+            }
             self.queue.async {
                 do {
                     let value: Any?
                     switch call.method {
-                    case "inbox": value = try self.vault.pdfNames()
                     case "list": value = try self.vault.list()
-                    case "add":
-                        value = try self.vault.add(args["file"] as? String ?? "", bank: args["bank"] as? String ?? "")
                     case "remove":
                         try self.vault.fm.removeItem(at: self.vault.find(args["id"] as? String ?? ""))
                         value = nil
@@ -365,6 +385,51 @@ private final class Vault {
                 }
             }
         }
+    }
+
+    private func pickPDF(bank: String?, reply: @escaping FlutterResult) {
+        guard let bank, ["saras", "indus"].contains(bank), pendingImport == nil,
+              let root = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .filter({ $0.activationState == .foregroundActive }).flatMap(\.windows)
+                .first(where: { $0.isKeyWindow })?.rootViewController else {
+            reply(FlutterError(code: "picker", message: "Could not open Files.", details: nil))
+            return
+        }
+        var presenter = root
+        while let presented = presenter.presentedViewController { presenter = presented }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.pdf], asCopy: false)
+        picker.modalPresentationStyle = .fullScreen
+        picker.allowsMultipleSelection = false
+        picker.delegate = self
+        pendingImport = (bank, reply)
+        presenter.present(picker, animated: true)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        finishImport(nil)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let bank = pendingImport?.bank, let url = urls.first else {
+            finishImport(nil)
+            return
+        }
+        queue.async {
+            do {
+                let statement = try self.vault.add(url, bank: bank)
+                DispatchQueue.main.async { self.finishImport(statement) }
+            } catch {
+                DispatchQueue.main.async {
+                    self.finishImport(FlutterError(code: "import", message: error.localizedDescription, details: nil))
+                }
+            }
+        }
+    }
+
+    private func finishImport(_ value: Any?) {
+        let reply = pendingImport?.reply
+        pendingImport = nil
+        reply?(value)
     }
 
     private func printRows(_ arguments: Any?, _ result: @escaping FlutterResult) {

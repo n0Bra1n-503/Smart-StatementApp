@@ -167,14 +167,11 @@ class _RegisterState extends State<Register> {
   }
 
   Future<void> add(Bank bank) async {
-    final file = await showModalBottomSheet<String>(
-      context: context, isScrollControlled: true, showDragHandle: true,
-      builder: (_) => Inbox(bank: bank),
-    );
-    if (file == null || !mounted) return;
     setState(() => busy = true);
     try {
-      final data = await local.invokeMapMethod<Object?, Object?>('add', {'file': file, 'bank': bank.name});
+      final data = await local.invokeMapMethod<Object?, Object?>(
+        'pickAndAdd', {'bank': bank.name},
+      );
       if (data == null || !mounted) return;
       final statement = Statement(data);
       setState(() => statements.add(statement));
@@ -271,6 +268,10 @@ class _RegisterState extends State<Register> {
                       icon: Icon(bank.icon, size: 17), label: Text('Add ${bank.label}'),
                     ),
                 ]),
+                const Padding(
+                  padding: EdgeInsets.only(top: 6),
+                  child: Text('Choose a PDF under On My iPhone in Files.', style: TextStyle(color: muted)),
+                ),
                 if (busy) const Padding(
                   padding: EdgeInsets.symmetric(vertical: 12), child: LinearProgressIndicator(),
                 ),
@@ -391,79 +392,6 @@ class Summary extends StatelessWidget {
       ]),
     );
   }
-}
-
-class Inbox extends StatefulWidget {
-  const Inbox({super.key, required this.bank});
-  final Bank bank;
-
-  @override
-  State<Inbox> createState() => _InboxState();
-}
-
-class _InboxState extends State<Inbox> with WidgetsBindingObserver {
-  late Future<List<String>> files;
-
-  Future<List<String>> read() async => await local.invokeListMethod<String>('inbox') ?? [];
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    files = read();
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) setState(() => files = read());
-  }
-
-  @override
-  Widget build(BuildContext context) => SafeArea(
-    child: Padding(
-      padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-      child: SizedBox(
-        height: MediaQuery.sizeOf(context).height * .48,
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Add ${widget.bank.label} statement', style: Theme.of(context).textTheme.headlineSmall),
-          const SizedBox(height: 8),
-          const Text('In Files, copy the PDF to On My iPhone → Smart Statement. Then select it below.'),
-          TextButton.icon(
-            onPressed: () => setState(() => files = read()),
-            icon: const Icon(Icons.refresh), label: const Text('Refresh local files'),
-          ),
-          Expanded(
-            child: FutureBuilder<List<String>>(
-              future: files,
-              builder: (context, snapshot) {
-                if (snapshot.connectionState != ConnectionState.done) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-                if (snapshot.hasError) return const Center(child: Text('Could not open the local folder.'));
-                final names = snapshot.data ?? [];
-                if (names.isEmpty) return const Center(child: Text('No PDFs in the local folder.'));
-                return ListView.builder(
-                  itemCount: names.length,
-                  itemBuilder: (_, i) => ListTile(
-                    leading: const Icon(Icons.picture_as_pdf_outlined),
-                    title: Text(names[i]),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => Navigator.pop(context, names[i]),
-                  ),
-                );
-              },
-            ),
-          ),
-        ]),
-      ),
-    ),
-  );
 }
 
 class SourceRow extends StatefulWidget {
