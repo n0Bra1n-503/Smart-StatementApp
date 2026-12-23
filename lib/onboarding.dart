@@ -84,7 +84,7 @@ class _WelcomeFlowState extends State<WelcomeFlow> {
                             height: 4,
                             margin: const EdgeInsets.symmetric(horizontal: 3),
                             decoration: BoxDecoration(
-                              color: index <= step ? green : outline,
+                              color: index <= step ? context.colors.accent : context.colors.outline,
                               borderRadius: BorderRadius.circular(2),
                             ),
                           )),
@@ -100,17 +100,21 @@ class _WelcomeFlowState extends State<WelcomeFlow> {
                   OnboardingArt(step: step),
                   const SizedBox(height: 22),
                   Text(page.$1, style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                    color: ink, fontWeight: FontWeight.w800, letterSpacing: -0.7,
+                    color: context.colors.ink, fontWeight: FontWeight.w800, letterSpacing: -0.7,
                   )),
                   const SizedBox(height: 9),
-                  Text(page.$2, style: const TextStyle(color: muted, fontSize: 16, height: 1.5)),
+                  Text(page.$2, style: TextStyle(color: context.colors.muted, fontSize: 16, height: 1.5)),
+                  if (step == 0) ...[
+                    const SizedBox(height: 20),
+                    const PrivacyNote(text: 'Works offline. Your statements never leave your iPhone.'),
+                  ],
                   if (last) ...[
                     const SizedBox(height: 18),
                     BankChoices(selected: selected, onChanged: saving ? null : select),
                   ],
                   if (failure != null) ...[
                     const SizedBox(height: 12),
-                    Text(failure!, style: const TextStyle(color: red)),
+                    Text(failure!, style: TextStyle(color: context.colors.red)),
                   ],
                 ],
               )),
@@ -175,12 +179,12 @@ class _BankSettingsState extends State<BankSettings> {
           constraints: const BoxConstraints(maxWidth: 540),
           child: ListView(padding: const EdgeInsets.all(22), children: [
             Text('Banks in your register', style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-              color: ink, fontWeight: FontWeight.w800,
+              color: context.colors.ink, fontWeight: FontWeight.w800,
             )),
             const SizedBox(height: 8),
-            const Text(
+            Text(
               'Turning a bank off hides its transactions from the register. Its imported statements stay on this device.',
-              style: TextStyle(color: muted, height: 1.5),
+              style: TextStyle(color: context.colors.muted, height: 1.5),
             ),
             const SizedBox(height: 18),
             BankChoices(
@@ -196,8 +200,10 @@ class _BankSettingsState extends State<BankSettings> {
             ),
             if (failure != null) ...[
               const SizedBox(height: 12),
-              Text(failure!, style: const TextStyle(color: red)),
+              Text(failure!, style: TextStyle(color: context.colors.red)),
             ],
+            const SizedBox(height: 22),
+            const PrivacyNote(text: 'Works offline. Imported PDFs and transaction data stay on your iPhone.'),
             const SizedBox(height: 22),
             FilledButton(
               onPressed: selected.isEmpty || saving ? null : save,
@@ -225,21 +231,21 @@ class BankChoices extends StatelessWidget {
           child: CheckboxListTile(
             value: selected.contains(bank),
             onChanged: onChanged == null ? null : (value) => onChanged!(bank, value ?? false),
-            secondary: IconTile(icon: bank.icon, foreground: green, background: mint),
-            title: Text(bank.label, style: const TextStyle(color: ink, fontWeight: FontWeight.w800)),
+            secondary: BankBadge(bank: bank),
+            title: Text(bank.label, style: TextStyle(color: context.colors.ink, fontWeight: FontWeight.w800)),
             contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
           ),
         ),
       ),
-    const Padding(
+    Padding(
       padding: EdgeInsets.only(top: 4),
-      child: Text('More banks coming soon', style: TextStyle(color: muted)),
+      child: Text('More banks coming soon', style: TextStyle(color: context.colors.muted)),
     ),
     if (selected.isEmpty)
-      const Padding(
+      Padding(
         padding: EdgeInsets.only(top: 8),
         child: Text('Choose at least one bank to continue.',
-          textAlign: TextAlign.center, style: TextStyle(color: muted)),
+          textAlign: TextAlign.center, style: TextStyle(color: context.colors.muted)),
       ),
   ]);
 }
@@ -257,7 +263,7 @@ class OnboardingArt extends StatelessWidget {
         borderRadius: BorderRadius.circular(24),
         gradient: const LinearGradient(
           begin: Alignment.topLeft, end: Alignment.bottomRight,
-          colors: [ink, Color(0xff225f50)],
+          colors: [Color(0xff1c1d4a), Color(0xff4448b8)],
         ),
       ),
       child: Center(
@@ -266,7 +272,7 @@ class OnboardingArt extends StatelessWidget {
             _IllustratedDocument(icon: Icons.picture_as_pdf_outlined),
             Padding(
               padding: EdgeInsets.symmetric(horizontal: 11),
-              child: Icon(Icons.arrow_forward_rounded, color: Color(0xffa9e8c8)),
+              child: Icon(Icons.arrow_forward_rounded, color: Color(0xffc3c6ff)),
             ),
             _IllustratedDocument(icon: Icons.list_alt_rounded),
           ]),
@@ -279,12 +285,12 @@ class OnboardingArt extends StatelessWidget {
             ),
           ]),
           _ => const Row(mainAxisSize: MainAxisSize.min, children: [
-            IconTile(icon: Icons.account_balance_outlined, foreground: ink, background: mint),
+            IconTile(icon: Icons.account_balance_outlined, foreground: Color(0xff1c1d4a), background: Color(0xffeaebfa)),
             Padding(
               padding: EdgeInsets.symmetric(horizontal: 12),
-              child: Icon(Icons.add_rounded, color: Color(0xffa9e8c8)),
+              child: Icon(Icons.add_rounded, color: Color(0xffc3c6ff)),
             ),
-            IconTile(icon: Icons.account_balance_wallet_outlined, foreground: ink, background: mint),
+            IconTile(icon: Icons.account_balance_wallet_outlined, foreground: Color(0xff1c1d4a), background: Color(0xffeaebfa)),
           ]),
         },
       ),
@@ -306,13 +312,13 @@ class _IllustratedDocument extends StatelessWidget {
       borderRadius: BorderRadius.circular(12),
     ),
     child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Icon(icon, size: 24, color: green),
+      Icon(icon, size: 24, color: const Color(0xff4448b8)),
       const SizedBox(height: 9),
       for (final width in [44.0, 36.0, 27.0])
         Container(
           width: width, height: 4,
           margin: const EdgeInsets.only(bottom: 4),
-          decoration: BoxDecoration(color: outline, borderRadius: BorderRadius.circular(2)),
+          decoration: BoxDecoration(color: const Color(0xffe5e7f0), borderRadius: BorderRadius.circular(2)),
         ),
     ]),
   );

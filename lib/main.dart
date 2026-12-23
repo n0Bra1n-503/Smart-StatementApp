@@ -1,31 +1,30 @@
-import 'dart:typed_data';
-import 'dart:ui' show FontFeature;
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+part 'components.dart';
+part 'detail_and_filters.dart';
 part 'onboarding.dart';
 part 'statement_review.dart';
+part 'theme.dart';
 
 const local = MethodChannel('smartstatement/local');
-const ink = Color(0xff142b32);
-const green = Color(0xff176547);
-const red = Color(0xffa53539);
-const muted = Color(0xff59716a);
-const paper = Color(0xfff4f7f6);
-const outline = Color(0xffdfe8e4);
-const mint = Color(0xffe1f2ea);
-const rose = Color(0xfffaecea);
-const amountFeatures = [FontFeature.tabularFigures()];
-
 enum Bank {
-  saras('Saraswat', Icons.account_balance_outlined),
-  indus('IndusInd', Icons.account_balance_wallet_outlined),
-  axis('Axis Bank', Icons.account_balance_rounded);
+  saras('Saraswat', Icons.account_balance_outlined,
+    Color(0xff0b6e99), Color(0xffe2f2f9), Color(0xff7fcdee), Color(0xff14303f)),
+  indus('IndusInd', Icons.account_balance_wallet_outlined,
+    Color(0xff8c3b2e), Color(0xfff8e9e4), Color(0xfff0a493), Color(0xff38231e)),
+  axis('Axis Bank', Icons.account_balance_rounded,
+    Color(0xff84245a), Color(0xfff8e8f1), Color(0xffec9cc6), Color(0xff38202f));
 
-  const Bank(this.label, this.icon);
+  const Bank(this.label, this.icon, this._color, this._tint, this._darkColor, this._darkTint);
   final String label;
   final IconData icon;
+  final Color _color, _tint, _darkColor, _darkTint;
+
+  Color color(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark ? _darkColor : _color;
+  Color tint(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark ? _darkTint : _tint;
 }
 
 String money(int paise, {bool signed = false}) {
@@ -45,6 +44,11 @@ String money(int paise, {bool signed = false}) {
 String dateLabel(DateTime day, {bool year = true}) {
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   return '${day.day} ${months[day.month - 1]}${year ? ' ${day.year}' : ''}';
+}
+
+String dayLabel(DateTime day) {
+  const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  return '${days[day.weekday - 1]}, ${dateLabel(day)}';
 }
 
 class Statement {
@@ -120,6 +124,11 @@ class RegisterFilter {
 
   int get count => [bank, direction, range, min, max, party].where((value) => value != null).length;
 
+  /// Replaces the bank and direction, which the quick chips control.
+  RegisterFilter quick({required Bank? bank, required bool? direction}) => RegisterFilter(
+    bank: bank, direction: direction, range: range, min: min, max: max, party: party,
+  );
+
   bool matches(Entry row) =>
       (bank == null || row.statement.bank == bank) &&
       (direction == null || (direction! ? row.amount > 0 : row.amount < 0)) &&
@@ -136,38 +145,11 @@ class SmartStatement extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = ColorScheme.fromSeed(seedColor: green, surface: paper);
     return MaterialApp(
       title: 'Smart Statement',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: scheme,
-        scaffoldBackgroundColor: paper,
-        useMaterial3: true,
-        appBarTheme: const AppBarTheme(
-          backgroundColor: paper,
-          foregroundColor: ink,
-          surfaceTintColor: Colors.transparent,
-          centerTitle: false,
-        ),
-        navigationBarTheme: const NavigationBarThemeData(
-          backgroundColor: Colors.white,
-          indicatorColor: mint,
-        ),
-        snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
-        inputDecorationTheme: InputDecorationTheme(
-          filled: true,
-          fillColor: Colors.white,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(16),
-            borderSide: const BorderSide(color: outline),
-          ),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(16),
-            borderSide: const BorderSide(color: outline),
-          ),
-        ),
-      ),
+      theme: buildTheme(Brightness.light),
+      darkTheme: buildTheme(Brightness.dark),
       home: const Register(),
     );
   }
@@ -278,6 +260,7 @@ class _RegisterState extends State<Register> {
       );
       if (data == null || !mounted) return;
       final statement = Statement(data);
+      HapticFeedback.mediumImpact();
       setState(() => statements.add(statement));
       final summary = statement.records.isEmpty
           ? 'Statement saved for review'
@@ -396,14 +379,11 @@ class _RegisterState extends State<Register> {
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 20,
-        title: Row(children: [
-          const IconTile(icon: Icons.receipt_long_rounded, foreground: Colors.white, background: ink),
-          const SizedBox(width: 11),
-          const Flexible(child: Text(
-            'Smart Statement',
-            style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: -0.6),
-          )),
-        ]),
+        toolbarHeight: 64,
+        title: Text(
+          destination == 0 ? 'Register' : 'Statements',
+          style: Theme.of(context).textTheme.headlineMedium,
+        ),
         actions: [
           if (destination == 0)
             IconButton(
@@ -416,7 +396,7 @@ class _RegisterState extends State<Register> {
             icon: const Icon(Icons.settings_outlined),
             onPressed: enabledBanks == null || busy ? null : openSettings,
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 10),
         ],
       ),
       bottomNavigationBar: NavigationBar(
@@ -454,61 +434,102 @@ class _RegisterState extends State<Register> {
     List<Entry> all, List<Entry> rows, List<String> parties,
     int credits, int debits, bool filtered,
   ) {
+    final days = <DateTime, List<Entry>>{};
+    for (final row in rows) {
+      days.putIfAbsent(row.day, () => []).add(row);
+    }
+    final groups = days.values.toList();
+    final banks = Bank.values.where((bank) => enabledBanks?.contains(bank) == true).toList();
+
+    Widget chip(String label, bool selected, RegisterFilter next) => Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: ChoiceChip(
+        label: Text(label),
+        selected: selected,
+        onSelected: (_) {
+          HapticFeedback.selectionClick();
+          setState(() => filter = next);
+        },
+      ),
+    );
+
     return CustomScrollView(
       key: const PageStorageKey('register'),
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       slivers: [
         SliverPadding(
-          padding: const EdgeInsets.fromLTRB(20, 14, 20, 0),
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
           sliver: SliverList.list(children: [
             if (all.isNotEmpty) ...[
               Summary(
                 count: rows.length, credits: credits, debits: debits, filtered: filtered,
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 16),
               Row(children: [
-                Expanded(child: Text('Transactions', style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                  color: ink, fontWeight: FontWeight.w800,
-                ))),
-                OutlinedButton.icon(
-                  onPressed: busy ? null : () => editFilters(parties),
-                  icon: const Icon(Icons.tune_rounded, size: 18),
-                  label: Text(filter.count == 0 ? 'Filters' : 'Filters (${filter.count})'),
-                ),
-              ]),
-              const SizedBox(height: 10),
-              TextField(
-                controller: search,
-                onChanged: (_) => setState(() {}),
-                textInputAction: TextInputAction.search,
-                decoration: InputDecoration(
-                  hintText: 'Search party name',
-                  prefixIcon: const Icon(Icons.search_rounded),
-                  suffixIcon: search.text.isEmpty ? null : IconButton(
-                    tooltip: 'Clear search',
-                    onPressed: () => setState(search.clear),
-                    icon: const Icon(Icons.close_rounded),
+                Expanded(child: TextField(
+                  controller: search,
+                  onChanged: (_) => setState(() {}),
+                  textInputAction: TextInputAction.search,
+                  decoration: InputDecoration(
+                    hintText: 'Search party name',
+                    prefixIcon: Icon(Icons.search_rounded, color: context.colors.muted),
+                    suffixIcon: search.text.isEmpty ? null : IconButton(
+                      tooltip: 'Clear search',
+                      onPressed: () => setState(search.clear),
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ),
+                )),
+                const SizedBox(width: 10),
+                Badge(
+                  isLabelVisible: filter.count > 0,
+                  label: Text('${filter.count}'),
+                  backgroundColor: context.colors.accent,
+                  child: IconButton.outlined(
+                    tooltip: 'Filters',
+                    onPressed: busy ? null : () => editFilters(parties),
+                    style: IconButton.styleFrom(
+                      fixedSize: const Size.square(50),
+                      backgroundColor: context.colors.card,
+                      side: BorderSide(color: context.colors.outline),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    ),
+                    icon: const Icon(Icons.tune_rounded),
                   ),
                 ),
+              ]),
+              const SizedBox(height: 8),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(children: [
+                  chip('All', filter.bank == null && filter.direction == null,
+                    filter.quick(bank: null, direction: null)),
+                  chip('Money in', filter.direction == true,
+                    filter.quick(bank: filter.bank, direction: filter.direction == true ? null : true)),
+                  chip('Money out', filter.direction == false,
+                    filter.quick(bank: filter.bank, direction: filter.direction == false ? null : false)),
+                  if (banks.length > 1)
+                    for (final bank in banks)
+                      chip(bank.label, filter.bank == bank,
+                        filter.quick(bank: filter.bank == bank ? null : bank, direction: filter.direction)),
+                ]),
               ),
               if (filtered)
                 Align(
                   alignment: Alignment.centerLeft,
-                  child: TextButton(
+                  child: TextButton.icon(
                     onPressed: clearFilters,
-                    child: const Text('Clear search and filters'),
+                    icon: const Icon(Icons.filter_alt_off_outlined, size: 18),
+                    label: const Text('Clear search and filters'),
                   ),
                 ),
             ],
             if (busy) const ImportProgress(label: 'Working on device…'),
             if (loadError != null)
-              ListTile(
-                title: Text(loadError!),
-                trailing: TextButton(onPressed: busy ? null : load, child: const Text('Retry')),
-              ),
+              ErrorBanner(message: loadError!, onRetry: busy ? null : load),
             if (all.isEmpty && !busy && loadError == null)
               EmptyPanel(
-                icon: Icons.account_balance_wallet_outlined,
+                icon: Icons.receipt_long_rounded,
                 title: 'Your transaction register',
                 description: 'Import a bank statement PDF to see your transactions together by date.',
                 action: FilledButton.icon(
@@ -526,31 +547,15 @@ class _RegisterState extends State<Register> {
           ]),
         ),
         SliverPadding(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 28),
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 28),
           sliver: SliverList.builder(
-            itemCount: rows.length,
-            itemBuilder: (context, index) {
-              final row = rows[index];
-              return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                if (index == 0 || row.day != rows[index - 1].day)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(2, 14, 2, 8),
-                    child: Row(children: [
-                      Text(dateLabel(row.day), style: const TextStyle(
-                        color: muted, fontWeight: FontWeight.w800, fontSize: 13,
-                      )),
-                      const SizedBox(width: 12),
-                      const Expanded(child: Divider(color: outline)),
-                    ]),
-                  ),
-                TransactionTile(
-                  entry: row,
-                  onTap: () => Navigator.push(context, MaterialPageRoute<void>(
-                    builder: (_) => SourceRow(entry: row),
-                  )),
-                ),
-              ]);
-            },
+            itemCount: groups.length,
+            itemBuilder: (context, index) => DayGroup(
+              rows: groups[index],
+              onTap: (row) => Navigator.push(context, MaterialPageRoute<void>(
+                builder: (_) => SourceRow(entry: row),
+              )),
+            ),
           ),
         ),
       ],
@@ -560,437 +565,46 @@ class _RegisterState extends State<Register> {
   Widget statementView() {
     return ListView(
       key: const PageStorageKey('statements'),
-      padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
       children: [
-        Text('Add a statement', style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-          color: ink, fontWeight: FontWeight.w800,
-        )),
-        const SizedBox(height: 6),
-        const Text('Choose a bank, then select a PDF under On My iPhone in Files.',
-          style: TextStyle(color: muted)),
-        const SizedBox(height: 16),
-        for (final bank in Bank.values.where((bank) => enabledBanks?.contains(bank) == true))
-          Padding(
-            padding: const EdgeInsets.only(bottom: 9),
-            child: SurfaceCard(
-              child: ListTile(
-                onTap: busy ? null : () => add(bank),
-                leading: IconTile(
-                  icon: bank.icon,
-                  foreground: bank == Bank.saras ? green : const Color(0xff354f90),
-                  background: bank == Bank.saras ? mint : const Color(0xffe9eefb),
-                ),
-                title: Text('Add ${bank.label}', style: const TextStyle(color: ink, fontWeight: FontWeight.w800)),
-                trailing: const Icon(Icons.add_circle_outline_rounded, color: green),
-              ),
+        const PrivacyNote(),
+        const SectionTitle('Add a statement'),
+        SurfaceCard(child: Column(children: [
+          for (final (index, bank) in Bank.values.where((bank) => enabledBanks?.contains(bank) == true).indexed) ...[
+            if (index > 0) const Divider(indent: 70),
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              onTap: busy ? null : () => add(bank),
+              leading: BankBadge(bank: bank),
+              title: Text('Add ${bank.label}', style: TextStyle(color: context.colors.ink, fontWeight: FontWeight.w700)),
+              subtitle: Text('Choose a PDF', style: TextStyle(color: context.colors.muted, fontSize: 13)),
+              trailing: Icon(Icons.add_circle_rounded, color: context.colors.accent, size: 28),
             ),
-          ),
-        const Padding(
-          padding: EdgeInsets.symmetric(vertical: 12),
-          child: Row(children: [
-            Icon(Icons.lock_outline_rounded, size: 17, color: green),
-            SizedBox(width: 8),
-            Expanded(child: Text('Statements are processed and kept on this device.',
-              style: TextStyle(color: muted))),
-          ]),
+          ],
+        ])),
+        Padding(
+          padding: EdgeInsets.fromLTRB(4, 8, 4, 0),
+          child: Text('Select a PDF saved under On My iPhone in Files.',
+            style: TextStyle(color: context.colors.muted, fontSize: 12)),
         ),
         if (busy) const ImportProgress(label: 'Opening or processing statement…'),
         if (loadError != null)
-          ListTile(
-            title: Text(loadError!),
-            trailing: TextButton(onPressed: busy ? null : load, child: const Text('Retry')),
-          ),
-        const SizedBox(height: 16),
-        Text('Imported statements', style: Theme.of(context).textTheme.titleLarge?.copyWith(
-          color: ink, fontWeight: FontWeight.w800,
-        )),
-        const SizedBox(height: 10),
+          ErrorBanner(message: loadError!, onRetry: busy ? null : load),
+        SectionTitle('Imported statements',
+          trailing: statements.isEmpty ? null : '${statements.length}'),
         if (statements.isEmpty && !busy && loadError == null)
-          const Text('Your imported PDFs will appear here.', style: TextStyle(color: muted)),
+          Text('Your imported PDFs will appear here.', style: TextStyle(color: context.colors.muted)),
         for (final statement in statements.reversed)
           Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: SurfaceCard(
-              child: ListTile(
-                contentPadding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
-                leading: const IconTile(
-                  icon: Icons.picture_as_pdf_outlined, foreground: green, background: mint,
-                ),
-                title: Text(statement.bank.label, style: const TextStyle(color: ink, fontWeight: FontWeight.w800)),
-                subtitle: Padding(
-                  padding: const EdgeInsets.only(top: 3),
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text(statement.filename, maxLines: 1, overflow: TextOverflow.ellipsis),
-                    Text(statement.periodLabel),
-                    Text('${statement.records.length} transactions'
-                      '${statement.suppliedPeriod ? '' : ' · dates from transactions'}'),
-                    if (enabledBanks?.contains(statement.bank) == false)
-                      const Text('Hidden from register', style: TextStyle(color: muted)),
-                    if (statement.importNotes.isNotEmpty)
-                      Text(statement.importNotes, style: const TextStyle(color: Color(0xff82431e))),
-                    if (statement.needsReview)
-                      TextButton.icon(
-                        onPressed: busy ? null : () => reviewStatement(statement),
-                        icon: const Icon(Icons.find_in_page_outlined, size: 18),
-                        label: const Text('Review unreadable entries'),
-                      ),
-                  ]),
-                ),
-                trailing: IconButton(
-                  tooltip: 'Remove statement',
-                  onPressed: busy ? null : () => remove(statement),
-                  icon: const Icon(Icons.delete_outline_rounded),
-                ),
-              ),
+            padding: const EdgeInsets.only(bottom: 12),
+            child: StatementCard(
+              statement: statement,
+              hidden: enabledBanks?.contains(statement.bank) == false,
+              onRemove: busy ? null : () => remove(statement),
+              onReview: busy ? null : () => reviewStatement(statement),
             ),
           ),
       ],
     );
   }
-}
-
-class SurfaceCard extends StatelessWidget {
-  const SurfaceCard({super.key, required this.child});
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Material(
-    color: Colors.white,
-    shape: RoundedRectangleBorder(
-      side: const BorderSide(color: outline),
-      borderRadius: BorderRadius.circular(18),
-    ),
-    clipBehavior: Clip.antiAlias,
-    child: child,
-  );
-}
-
-class IconTile extends StatelessWidget {
-  const IconTile({super.key, required this.icon, required this.foreground, required this.background});
-  final IconData icon;
-  final Color foreground, background;
-
-  @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: BoxDecoration(color: background, borderRadius: BorderRadius.circular(12)),
-    child: SizedBox.square(dimension: 40, child: Icon(icon, size: 21, color: foreground)),
-  );
-}
-
-class EmptyPanel extends StatelessWidget {
-  const EmptyPanel({super.key, required this.icon, required this.title, required this.description, this.action});
-  final IconData icon;
-  final String title, description;
-  final Widget? action;
-
-  @override
-  Widget build(BuildContext context) => SurfaceCard(
-    child: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
-      child: Column(children: [
-        IconTile(icon: icon, foreground: green, background: mint),
-        const SizedBox(height: 14),
-        Text(title, textAlign: TextAlign.center, style: Theme.of(context).textTheme.titleLarge?.copyWith(
-          color: ink, fontWeight: FontWeight.w800,
-        )),
-        const SizedBox(height: 7),
-        Text(description, textAlign: TextAlign.center, style: const TextStyle(color: muted, height: 1.5)),
-        if (action != null) ...[const SizedBox(height: 18), action!],
-      ]),
-    ),
-  );
-}
-
-class ImportProgress extends StatelessWidget {
-  const ImportProgress({super.key, required this.label});
-  final String label;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 12),
-    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(label, style: const TextStyle(color: muted)),
-      const SizedBox(height: 6),
-      const LinearProgressIndicator(),
-    ]),
-  );
-}
-
-class TransactionTile extends StatelessWidget {
-  const TransactionTile({super.key, required this.entry, required this.onTap});
-  final Entry entry;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final debit = entry.amount < 0;
-    final color = debit ? red : green;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: SurfaceCard(
-        child: InkWell(
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(children: [
-              IconTile(
-                icon: debit ? Icons.north_east_rounded : Icons.south_west_rounded,
-                foreground: color,
-                background: debit ? rose : mint,
-              ),
-              const SizedBox(width: 10),
-              Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(entry.party, maxLines: 2, overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: ink, fontWeight: FontWeight.w800)),
-                const SizedBox(height: 3),
-                Text(entry.statement.bank.label, style: const TextStyle(color: muted, fontSize: 12)),
-              ])),
-              const SizedBox(width: 8),
-              Flexible(child: Text(money(entry.amount, signed: true),
-                textAlign: TextAlign.right,
-                style: TextStyle(color: color, fontWeight: FontWeight.w800, fontFeatures: amountFeatures))),
-              const SizedBox(width: 4),
-              const Icon(Icons.chevron_right_rounded, size: 16, color: muted),
-            ]),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class Summary extends StatelessWidget {
-  const Summary({super.key, required this.count, required this.credits, required this.debits, required this.filtered});
-  final int count, credits, debits;
-  final bool filtered;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(20),
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(24),
-      gradient: const LinearGradient(
-        begin: Alignment.topLeft, end: Alignment.bottomRight,
-        colors: [ink, Color(0xff1b5046)],
-      ),
-    ),
-    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(filtered ? 'Filtered activity' : 'Account activity',
-        style: const TextStyle(color: Color(0xffc3e0d6), fontWeight: FontWeight.w700)),
-      const SizedBox(height: 4),
-      Text('$count ${count == 1 ? 'transaction' : 'transactions'}',
-        style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.w800, letterSpacing: -0.7)),
-      const Padding(
-        padding: EdgeInsets.symmetric(vertical: 12),
-        child: Divider(color: Color(0xff52766d), height: 1),
-      ),
-      Wrap(spacing: 28, runSpacing: 14, children: [
-        for (final item in [
-          ('Credits', credits, const Color(0xffa9e8c8)),
-          ('Debits', debits, const Color(0xffffc1ba)),
-        ])
-          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(item.$1, style: const TextStyle(color: Color(0xffd9ede7))),
-            const SizedBox(height: 3),
-            Text(money(item.$2, signed: true), style: TextStyle(
-              color: item.$3, fontWeight: FontWeight.w800, fontSize: 19, fontFeatures: amountFeatures,
-            )),
-          ]),
-      ]),
-    ]),
-  );
-}
-
-class SourceRow extends StatefulWidget {
-  const SourceRow({super.key, required this.entry});
-  final Entry entry;
-  @override
-  State<SourceRow> createState() => _SourceRowState();
-}
-
-class _SourceRowState extends State<SourceRow> {
-  late final image = widget.entry.source();
-
-  @override
-  Widget build(BuildContext context) {
-    final row = widget.entry;
-    return Scaffold(
-      appBar: AppBar(title: const Text('Original transaction')),
-      body: SafeArea(
-        child: ListView(padding: const EdgeInsets.all(20), children: [
-          SurfaceCard(
-            child: Padding(
-              padding: const EdgeInsets.all(18),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(row.party, style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  color: ink, fontWeight: FontWeight.w800,
-                )),
-                const SizedBox(height: 6),
-                Text('${dateLabel(row.day)} · ${row.statement.bank.label}',
-                  style: const TextStyle(color: muted)),
-                const SizedBox(height: 10),
-                Text(money(row.amount, signed: true), style: TextStyle(
-                  fontSize: 25, fontWeight: FontWeight.w800,
-                  color: row.amount < 0 ? red : green, fontFeatures: amountFeatures,
-                )),
-              ]),
-            ),
-          ),
-          const SizedBox(height: 22),
-          FutureBuilder<Uint8List?>(
-            future: image,
-            builder: (context, snapshot) {
-              if (snapshot.connectionState != ConnectionState.done) {
-                return const Center(child: CircularProgressIndicator());
-              }
-              if (snapshot.data == null) return const Text('Could not render the original row.');
-              return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('PDF preview · Page ${row.page + 1}',
-                  style: const TextStyle(color: ink, fontWeight: FontWeight.w800)),
-                const SizedBox(height: 8),
-                SurfaceCard(child: SizedBox(
-                  height: 180,
-                  child: InteractiveViewer(
-                    minScale: 1, maxScale: 8,
-                    child: Center(child: Image.memory(snapshot.data!, semanticLabel: 'Cropped PDF transaction')),
-                  ),
-                )),
-                const SizedBox(height: 8),
-                const Text('Pinch to zoom', style: TextStyle(color: muted)),
-              ]);
-            },
-          ),
-          if (row.description.isNotEmpty) ...[
-            const SizedBox(height: 24),
-            const Text('Statement narration', style: TextStyle(fontWeight: FontWeight.bold)),
-            const SizedBox(height: 6),
-            SelectableText(row.description),
-          ],
-        ]),
-      ),
-    );
-  }
-}
-
-class FilterEditor extends StatefulWidget {
-  const FilterEditor({super.key, required this.initial, required this.parties, required this.banks});
-  final RegisterFilter initial;
-  final List<String> parties;
-  final Set<Bank> banks;
-  @override
-  State<FilterEditor> createState() => _FilterEditorState();
-}
-
-class _FilterEditorState extends State<FilterEditor> {
-  late Bank? bank = widget.initial.bank;
-  late bool? direction = widget.initial.direction;
-  late DateTimeRange? range = widget.initial.range;
-  late String? party = widget.parties.contains(widget.initial.party) ? widget.initial.party : null;
-  late final min = TextEditingController(text: editMoney(widget.initial.min));
-  late final max = TextEditingController(text: editMoney(widget.initial.max));
-  String? invalid;
-
-  String editMoney(int? paise) => paise == null ? '' : (paise / 100).toStringAsFixed(2);
-
-  @override
-  void dispose() {
-    min.dispose();
-    max.dispose();
-    super.dispose();
-  }
-
-  int? parse(String text) {
-    final value = text.trim();
-    if (!RegExp(r'^\d{1,13}(\.\d{1,2})?$').hasMatch(value)) return null;
-    final parts = value.split('.');
-    return int.parse(parts.first) * 100 + (parts.length == 2 ? int.parse(parts[1].padRight(2, '0')) : 0);
-  }
-
-  void apply() {
-    final low = parse(min.text);
-    final high = parse(max.text);
-    if ((low == null && min.text.trim().isNotEmpty) ||
-        (high == null && max.text.trim().isNotEmpty) ||
-        (low != null && high != null && low > high)) {
-      setState(() => invalid = 'Enter valid amounts with the minimum at or below the maximum.');
-      return;
-    }
-    Navigator.pop(context, RegisterFilter(
-      bank: bank, direction: direction, range: range, party: party, min: low, max: high,
-    ));
-  }
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
-    child: SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 0, 20, 26),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        Text('Filter transactions', style: Theme.of(context).textTheme.headlineSmall),
-        const SizedBox(height: 16),
-        DropdownButtonFormField<Bank>(
-          initialValue: bank, decoration: const InputDecoration(labelText: 'Bank'),
-          items: [
-            const DropdownMenuItem(child: Text('All banks')),
-            for (final value in Bank.values.where(widget.banks.contains)) DropdownMenuItem(value: value, child: Text(value.label)),
-          ],
-          onChanged: (value) => setState(() => bank = value),
-        ),
-        const SizedBox(height: 10),
-        DropdownButtonFormField<String>(
-          initialValue: party, decoration: const InputDecoration(labelText: 'Party'),
-          isExpanded: true,
-          items: [
-            const DropdownMenuItem(child: Text('All parties')),
-            for (final name in widget.parties)
-              DropdownMenuItem(value: name, child: Text(name, overflow: TextOverflow.ellipsis)),
-          ],
-          onChanged: (value) => setState(() => party = value),
-        ),
-        const SizedBox(height: 10),
-        DropdownButtonFormField<bool>(
-          initialValue: direction, decoration: const InputDecoration(labelText: 'Direction'),
-          items: const [
-            DropdownMenuItem(child: Text('Credits and debits')),
-            DropdownMenuItem(value: true, child: Text('Credits')),
-            DropdownMenuItem(value: false, child: Text('Debits')),
-          ],
-          onChanged: (value) => setState(() => direction = value),
-        ),
-        const SizedBox(height: 8),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.calendar_today_outlined),
-          title: Text(range == null ? 'Any date' : '${dateLabel(range!.start)} – ${dateLabel(range!.end)}'),
-          trailing: range == null ? null : IconButton(
-            tooltip: 'Clear dates', onPressed: () => setState(() => range = null), icon: const Icon(Icons.close),
-          ),
-          onTap: () async {
-            final value = await showDateRangePicker(
-              context: context, firstDate: DateTime(1900), lastDate: DateTime(2200),
-              initialDateRange: range,
-            );
-            if (value != null && mounted) setState(() => range = value);
-          },
-        ),
-        const SizedBox(height: 4),
-        const Text('Amount range (₹)'),
-        const SizedBox(height: 6),
-        Row(children: [
-          for (final field in [(min, 'Minimum'), (max, 'Maximum')]) ...[
-            if (field.$1 == max) const SizedBox(width: 10),
-            Expanded(child: TextField(
-              controller: field.$1, keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              decoration: InputDecoration(labelText: field.$2),
-            )),
-          ],
-        ]),
-        if (invalid != null)
-          Padding(padding: const EdgeInsets.only(top: 8), child: Text(invalid!, style: const TextStyle(color: red))),
-        const SizedBox(height: 18),
-        FilledButton(onPressed: apply, child: const Text('Apply filters')),
-        TextButton(onPressed: () => Navigator.pop(context, const RegisterFilter()), child: const Text('Clear filters')),
-      ]),
-    ),
-  );
 }

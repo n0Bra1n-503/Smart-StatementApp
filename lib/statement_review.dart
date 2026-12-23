@@ -126,7 +126,7 @@ class _StatementReviewState extends State<StatementReview> {
             if (index == 0) {
               return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(statement.bank.label, style: Theme.of(context).textTheme.headlineSmall),
-                Text(statement.filename, style: const TextStyle(color: muted)),
+                Text(statement.filename, style: TextStyle(color: context.colors.muted)),
                 const SizedBox(height: 12),
                 if (items == null)
                   const Text('Rescan the saved PDF to locate the unreadable areas.')
@@ -142,6 +142,7 @@ class _StatementReviewState extends State<StatementReview> {
                     label: const Text('Rescan saved PDF'),
                   ),
                 ],
+                const SizedBox(height: 8),
                 OutlinedButton.icon(
                   onPressed: busy || exporting ? null : export,
                   icon: const Icon(Icons.folder_zip_outlined),
@@ -149,7 +150,7 @@ class _StatementReviewState extends State<StatementReview> {
                 ),
                 if (busy) const ImportProgress(label: 'Reviewing the PDF on device…'),
                 if (exporting) const ImportProgress(label: 'Creating diagnostics ZIP…'),
-                if (failure != null) Text(failure!, style: const TextStyle(color: red)),
+                if (failure != null) Text(failure!, style: TextStyle(color: context.colors.red)),
                 const SizedBox(height: 16),
               ]);
             }
@@ -159,7 +160,7 @@ class _StatementReviewState extends State<StatementReview> {
               padding: const EdgeInsets.only(bottom: 8),
               child: SurfaceCard(
                 child: ListTile(
-                  leading: const Icon(Icons.find_in_page_outlined, color: green),
+                  leading: IconTile(icon: Icons.find_in_page_outlined, foreground: context.colors.amber, background: context.colors.sand),
                   title: Text(item.fullPage ? 'Page ${item.page + 1}' :
                     'Row ${index} · Page ${item.page + 1}${day == null ? '' : ' · ${dateLabel(day)}'}'),
                   subtitle: Text(item.reason),
@@ -196,7 +197,7 @@ class _ReviewPreviewState extends State<ReviewPreview> {
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          Text(widget.item.reason, style: const TextStyle(color: muted)),
+          Text(widget.item.reason, style: TextStyle(color: context.colors.muted)),
           const SizedBox(height: 8),
           Expanded(
             child: SurfaceCard(
@@ -217,7 +218,7 @@ class _ReviewPreviewState extends State<ReviewPreview> {
             ),
           ),
           const SizedBox(height: 8),
-          const Text('Pinch to zoom', style: TextStyle(color: muted)),
+          Text('Pinch to zoom', style: TextStyle(color: context.colors.muted)),
         ]),
       ),
     ),
