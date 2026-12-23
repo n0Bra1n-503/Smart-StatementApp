@@ -1,6 +1,6 @@
 # Smart Statement
 
-An offline Flutter register for iPhone. Import Saraswat, IndusInd, Axis Bank, and State Bank of India statement PDFs, review their transactions together by date, and filter or print the current view.
+An offline Flutter register for iPhone. Import Saraswat, IndusInd, Axis Bank, State Bank of India, Bank of Baroda, Canara Bank, and ICICI Bank statement PDFs, review their transactions together by date, and filter or print the current view.
 
 ## Build on a Mac
 
@@ -21,7 +21,7 @@ The welcome screens explain PDF extraction and OCR limitations. Choose one or mo
 
 ## Import and review
 
-1. In the app, tap **Add Saraswat**, **Add IndusInd**, **Add Axis Bank**, or **Add SBI** to open the iOS Files picker.
+1. In the app, tap **Add Saraswat**, **Add IndusInd**, **Add Axis Bank**, **Add SBI**, **Add Bank of Baroda**, **Add Canara**, or **Add ICICI** (turn banks on in Settings) to open the iOS Files picker.
 2. Select the PDF from **Recents** or any available location under **Browse** in Files. You can add more than one statement per bank.
 3. The register groups results by transaction date, newest first. The import cards show each statement's declared date range when available, otherwise the dates covered by the extracted transactions.
 4. Search for a party or use **Filters** to select an exact party, bank, date range, amount range, or credit/debit. Tap a transaction to zoom into its original PDF row.
@@ -29,7 +29,7 @@ The welcome screens explain PDF extraction and OCR limitations. Choose one or mo
 
 The supplied Saraswat and IndusInd samples contain 19 and 17 transaction rows respectively. For a device smoke test, import both and check for 36 combined rows. Search for TANNU ENTERPRISES and BHALLA CATERING SERVICES, open each result's source crop, and try several filters before printing. The supplied Axis export contains 44 dated transaction rows, followed by reference material. In Axis, search for PAYTM PAYMENTS SERVICES LIM.
 
-SBI statements are read cell by cell from the PDF text layer. Scanned SBI pages are flagged for review; they are not run through text recognition.
+SBI, Bank of Baroda, Canara, and ICICI statements are read from the PDF text layer. Scanned pages from these banks are flagged for review; their transactions are not read with text recognition.
 
 ## Local data
 

@@ -16,7 +16,13 @@ enum Bank {
   axis('Axis Bank', Icons.account_balance_rounded,
     Color(0xff84245a), Color(0xfff8e8f1), Color(0xffec9cc6), Color(0xff38202f)),
   sbi('SBI', Icons.savings_outlined,
-    Color(0xff5b3fa8), Color(0xffefeafa), Color(0xffc4adf5), Color(0xff2b2247));
+    Color(0xff5b3fa8), Color(0xffefeafa), Color(0xffc4adf5), Color(0xff2b2247)),
+  bob('Bank of Baroda', Icons.currency_rupee_rounded,
+    Color(0xffa8470a), Color(0xfffdeee2), Color(0xfffbb482), Color(0xff3a2516)),
+  canara('Canara', Icons.assured_workload_outlined,
+    Color(0xff00687a), Color(0xffe0f4f7), Color(0xff6fd5e6), Color(0xff0f3338)),
+  icici('ICICI', Icons.corporate_fare_rounded,
+    Color(0xff7a5900), Color(0xfffbf0d2), Color(0xffecc55c), Color(0xff342a0e));
 
   const Bank(this.label, this.icon, this._color, this._tint, this._darkColor, this._darkTint);
   final String label;

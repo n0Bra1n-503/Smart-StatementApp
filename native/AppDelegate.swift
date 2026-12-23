@@ -37,13 +37,17 @@ private struct Line {
 }
 
 private enum StatementBank: String, CaseIterable {
-    case saras, indus, axis, sbi
+    case saras, indus, axis, sbi, bob, canara, icici
+
+    /// Layouts read from the PDF's own line selections rather than rebuilt glyphs.
+    var readsSelections: Bool { [.sbi, .bob, .canara, .icici].contains(self) }
 
     var width: CGFloat {
         switch self {
         case .saras: return 782
         case .indus: return 842
-        case .axis, .sbi: return 595
+        case .axis, .sbi, .bob, .icici: return 595
+        case .canara: return 709
         }
     }
 
@@ -53,6 +57,9 @@ private enum StatementBank: String, CaseIterable {
         case .indus: return 0..<120
         case .axis: return 35..<83
         case .sbi: return 15..<85.5
+        case .bob: return 49..<103
+        case .canara: return 14..<96
+        case .icici: return 20..<72
         }
     }
 
@@ -62,6 +69,9 @@ private enum StatementBank: String, CaseIterable {
         case .indus: return 36..<713
         case .axis: return 36..<444
         case .sbi: return 15..<588
+        case .bob: return 20..<576
+        case .canara: return 14..<696
+        case .icici: return 24..<588
         }
     }
 
@@ -71,6 +81,9 @@ private enum StatementBank: String, CaseIterable {
         case .indus: return ["indusind bank"]
         case .axis: return ["statement of axis account"]
         case .sbi: return ["state bank of india"]
+        case .bob: return ["barb0", "bank of baroda", "bob world"]
+        case .canara: return ["cnrb0", "canara bank"]
+        case .icici: return ["icicibank.com"]
         }
     }
 }
@@ -260,18 +273,28 @@ private enum Parser {
                 continue
             }
             let scale = bank.width / bounds.width
-            if bank == .sbi {
-                // SBI's export reports character positions out of step with its text, so
-                // this layout is read one table cell at a time through PDF selections.
+            if index == 0 && bank != .bob && isBarodaStatement(page, bounds: bounds) { throw wrongBankError() }
+            if bank.readsSelections {
+                // These exports report character positions out of step with their text, or
+                // wrap cells unevenly, so they are read through PDF selections.
                 let text = page.string ?? ""
-                if index == 0 && wrongBank([text], bank: bank) { throw wrongBankError() }
-                let parsed = parseSBIRows(page, index: index, bounds: bounds, scale: scale)
+                if index == 0 && wrongBank([selectionHeading(page, bounds: bounds, bank: bank)], bank: bank) {
+                    throw wrongBankError()
+                }
+                let parsed: RowResult
+                switch bank {
+                case .bob: parsed = parseBoBRows(page, index: index, bounds: bounds)
+                case .canara: parsed = parseCanaraRows(page, index: index, bounds: bounds)
+                case .icici: parsed = parseICICIRows(page, index: index, bounds: bounds)
+                default: parsed = parseSBIRows(page, index: index, bounds: bounds, scale: scale)
+                }
                 rows.append(contentsOf: parsed.rows)
                 issues.append(contentsOf: parsed.issues)
                 if parsed.rows.isEmpty && parsed.issues.isEmpty &&
-                    !text.lowercased().contains("computer generated statement") {
+                    !isClosingPage(page, text: text, bounds: bounds, scale: scale, bank: bank) {
                     issues.append(pageIssue(index))
                 }
+                if period == nil { period = headerPeriod(text, bank: bank) }
                 continue
             }
             var pageLines = lines(page, bounds: bounds, scale: scale)
@@ -307,6 +330,11 @@ private enum Parser {
             throw StatementFailure("No transaction rows or pages to review were found in this PDF.")
         }
         let dates = rows.compactMap { $0["day"] as? String }.sorted()
+        // A header period that does not cover the rows is not this file's period.
+        if bank.readsSelections, let header = period, let first = dates.first, let last = dates.last,
+           first < header.0 || last > header.1 {
+            period = nil
+        }
         var record: [String: Any] = [
             "rows": rows, "reviewItems": issues,
             "periodFromHeader": period != nil,
@@ -343,7 +371,7 @@ private enum Parser {
                 guard dates.count == 2 else { continue }
                 format.dateFormat = "yyyy-MM-dd"
                 return (format.string(from: dates[0]), format.string(from: dates[1]))
-            case .sbi:
+            case .sbi, .bob, .canara, .icici:
                 return nil
             case .saras:
                 guard text.lowercased().contains("date from"), text.lowercased().contains("date to"),
@@ -612,6 +640,292 @@ private enum Parser {
         return result
     }
 
+    // MARK: - Layouts read from PDF selections
+
+    private struct TextItem {
+        let text: String
+        let y: CGFloat
+    }
+
+    /// The text lines inside one table column, top to bottom.
+    private static func columnItems(
+        _ page: PDFPage, bounds: CGRect, _ column: Range<CGFloat>, centre: (CGRect) -> CGFloat = { $0.midY }
+    ) -> [TextItem] {
+        let region = CGRect(x: bounds.minX + column.lowerBound, y: bounds.minY,
+                            width: column.upperBound - column.lowerBound, height: bounds.height)
+        return (page.selection(for: region)?.selectionsByLine() ?? []).compactMap { line in
+            let text = (line.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : TextItem(text: text, y: centre(line.bounds(for: page)))
+        }.sorted { $0.y > $1.y }
+    }
+
+    private static func isAmount(_ text: String) -> Bool {
+        text.range(of: #"^-?[0-9][0-9,]*\.[0-9]{2}$"#, options: .regularExpression) != nil
+    }
+
+    private static func leadingDate(_ text: String) -> String? {
+        guard let range = text.range(of: #"^[0-9]{2}-[0-9]{2}-[0-9]{4}(?![0-9])"#,
+                                     options: .regularExpression) else { return nil }
+        return date(String(text[range]), yearFirst: false)
+    }
+
+    private static func nearest(_ items: [TextItem], to y: CGFloat, within distance: CGFloat) -> String? {
+        items.filter { abs($0.y - y) <= distance }.min { abs($0.y - y) < abs($1.y - y) }?.text
+    }
+
+    private static func appendRow(
+        _ result: inout RowResult, page: Int, bounds: CGRect, bank: StatementBank, top: CGFloat, bottom: CGFloat,
+        day: String?, amount: Int?, description: String, party: String
+    ) {
+        let columns = bank.cropColumn
+        let crop = [bounds.minX + columns.lowerBound, bottom, columns.upperBound - columns.lowerBound, top - bottom]
+        guard let day, let amount, !description.isEmpty else {
+            var reasons: [String] = []
+            if day == nil { reasons.append("The transaction date is missing or invalid.") }
+            if amount == nil { reasons.append("The debit or credit amount could not be read.") }
+            if description.isEmpty { reasons.append("No transaction description was found.") }
+            var issue: [String: Any] = ["page": page, "crop": crop, "reason": reasons.joined(separator: " ")]
+            issue["day"] = day
+            result.issues.append(issue)
+            return
+        }
+        result.rows.append(["day": day, "amount": amount, "party": party.isEmpty ? description : party,
+                            "description": description, "page": page, "crop": crop])
+    }
+
+    private static func fields(_ text: String, by separator: Character) -> [String] {
+        text.split(separator: separator, omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    static func bobParty(_ text: String) -> String {
+        let parts = fields(text, by: "/")
+        switch parts.first?.uppercased() {
+        case "UPI" where parts.count >= 5: return parts[4]
+        case "IMPS" where parts.count >= 4: return parts[3...].joined(separator: " / ")
+        case "MBK" where parts.count >= 4: return parts[3]
+        case "ACH DEBIT", "ACH CREDIT": return parts.count >= 2 ? parts[1] : text
+        default: return text
+        }
+    }
+
+    private static func parseBoBRows(_ page: PDFPage, index: Int, bounds: CGRect) -> RowResult {
+        var result = RowResult()
+        let dates = columnItems(page, bounds: bounds, StatementBank.bob.dateColumn)
+        guard let header = dates.first(where: { $0.text.hasPrefix("Transaction") }) else { return result }
+        let balances = columnItems(page, bounds: bounds, 495..<576).filter { $0.y < header.y - 10 && isAmount($0.text) }
+        let debits = columnItems(page, bounds: bounds, 363..<429)
+        let credits = columnItems(page, bounds: bounds, 429..<495)
+        for anchor in balances {
+            func cell(_ items: [TextItem]) -> Int? {
+                guard let text = nearest(items, to: anchor.y, within: 6) else { return nil }
+                return text == "-" ? 0 : amount(text)
+            }
+            // Read from the date column too: a long reference can start underneath the dates.
+            let region = CGRect(x: bounds.minX + 46, y: anchor.y - 10.5, width: 258, height: 21)
+            var pieces = (page.selection(for: region)?.string ?? "")
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(
+                    of: #"^(?:[0-9]{1,2}-[0-9]{1,2}-[0-9]{4,5}\s*|[0-9]{1,2}-\s*)+"#,
+                    with: "", options: .regularExpression) }
+                .filter { !$0.isEmpty && !($0.count == 1 && $0.first?.isNumber == true) }
+            // A wrapped last letter is sometimes listed before the line it belongs to.
+            if pieces.count > 1, pieces[0].count <= 2, pieces[0] != "U", pieces[1].contains("/") {
+                pieces.append(pieces.removeFirst())
+            }
+            // Long cells wrap mid-word.
+            let description = pieces.joined()
+            let withdrawal = cell(debits)
+            let deposit = cell(credits)
+            if description.contains("Opening Balance") && withdrawal == 0 && deposit == 0 { continue }
+            appendRow(&result, page: index, bounds: bounds, bank: .bob, top: anchor.y + 11, bottom: anchor.y - 11,
+                      day: nearest(dates, to: anchor.y, within: 10).flatMap(leadingDate),
+                      amount: signedAmount(withdrawal: withdrawal, deposit: deposit),
+                      description: description, party: bobParty(description))
+        }
+        return result
+    }
+
+    static func canaraParty(_ text: String) -> String {
+        let upper = text.uppercased()
+        let parts = fields(text, by: "-")
+        if upper.hasPrefix("NEFT ") || upper.hasPrefix("RTGS "), parts.count >= 4 { return parts[3] }
+        if upper.hasPrefix("UPI-") || upper.hasPrefix("SELF-"), parts.count >= 2 { return parts[1] }
+        if upper.hasPrefix("FUNDS TRANSFER"), parts.count >= 2 { return parts[1] }
+        if let payee = text.range(of: "for payee", options: .caseInsensitive) {
+            let name = text[payee.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: " -"))
+            if !name.isEmpty { return name }
+        }
+        return text
+    }
+
+    private static func parseCanaraRows(_ page: PDFPage, index: Int, bounds: CGRect) -> RowResult {
+        var result = RowResult()
+        let dates = columnItems(page, bounds: bounds, StatementBank.canara.dateColumn)
+        guard let header = dates.first(where: { $0.text.hasPrefix("Txn Date") }) else { return result }
+        let anchors = dates.filter {
+            $0.y < header.y - 10 && $0.text.range(of: #"^[0-9]{2}-[0-9]{2}-[0-9]{4}"#, options: .regularExpression) != nil
+        }
+        let narrations = columnItems(page, bounds: bounds, 252..<409).filter {
+            $0.text.range(of: #"^[0-9]{2}:[0-9]{2}:[0-9]{2}$"#, options: .regularExpression) == nil
+        }
+        let debits = columnItems(page, bounds: bounds, 463..<538).filter { isAmount($0.text) }
+        let credits = columnItems(page, bounds: bounds, 538..<612).filter { isAmount($0.text) }
+        for (number, anchor) in anchors.enumerated() {
+            // Cells are aligned to the top, so a row runs down to the next date.
+            let floor = number + 1 < anchors.count ? anchors[number + 1].y + 4 : bounds.minY + 30
+            var lines: [TextItem] = []
+            for item in narrations where item.y <= anchor.y + 4 && item.y > floor {
+                if (lines.last?.y ?? anchor.y) - item.y > 26 { break }
+                lines.append(item)
+            }
+            var description = ""
+            for line in lines {
+                description += (description.isEmpty || description.hasSuffix("-") ? "" : " ") + line.text
+            }
+            let debit = nearest(debits, to: anchor.y, within: 7)
+            let credit = nearest(credits, to: anchor.y, within: 7)
+            appendRow(&result, page: index, bounds: bounds, bank: .canara, top: anchor.y + 8,
+                      bottom: (lines.last?.y ?? anchor.y) - 8, day: leadingDate(anchor.text),
+                      amount: signedAmount(withdrawal: debit.map { amount($0) } ?? 0,
+                                           deposit: credit.map { amount($0) } ?? 0),
+                      description: description, party: canaraParty(description))
+        }
+        return result
+    }
+
+    static func iciciNarration(_ lines: [String]) -> (String, String) {
+        var text = ""
+        for piece in lines {
+            guard let last = text.last else { text = piece; continue }
+            let next = piece.prefix { $0 != " " && $0 != "/" }
+            // A lone letter or a lower-case start is the rest of a word cut by the cell edge.
+            let joins = "/-@".contains(last) || piece.hasPrefix("/") || next.count == 1 ||
+                piece.first?.isLowercase == true
+            text += (joins ? "" : " ") + piece
+        }
+        let parts = fields(text, by: "/")
+        var party = text
+        switch parts.first?.uppercased() {
+        case "UPI" where parts.count >= 4: party = parts[3]
+        case "MMT" where parts.count >= 4: party = parts.count >= 6 ? parts[4] : parts[3]
+        case "VPS", "IPS": if parts.count >= 3 { party = parts[1] }
+        case "BIL", "INF": if parts.count >= 3 { party = parts.last { !$0.isEmpty } ?? text }
+        case "CLG": if parts.count >= 2 { party = parts[1] }
+        default:
+            let dashed = fields(text, by: "-")
+            if ["NEFT", "RTGS"].contains(dashed.first?.uppercased() ?? ""), dashed.count >= 3 {
+                party = dashed[2]
+            } else if let colon = text.range(of: #"^TRFR (TO|FROM):\s*"#, options: .regularExpression) {
+                party = String(text[colon.upperBound...])
+            }
+        }
+        return (text, party)
+    }
+
+    private static func parseICICIRows(_ page: PDFPage, index: Int, bounds: CGRect) -> RowResult {
+        var result = RowResult()
+        // Line boxes stretch downwards past the text; their top edge is dependable.
+        func items(_ column: Range<CGFloat>) -> [TextItem] {
+            columnItems(page, bounds: bounds, column) { $0.maxY - 4 }
+        }
+        let particulars = items(156..<386)
+        guard let header = particulars.first(where: { $0.text.hasPrefix("PARTICULARS") }) else { return result }
+        // The closing totals row ends the table.
+        let total = (items(20..<72) + items(72..<150) + particulars)
+            .filter { $0.y < header.y && $0.text.hasPrefix("TOTAL") }.map(\.y).max() ?? bounds.minY
+        let balances = items(520..<592).filter { $0.y < header.y - 5 && $0.y > total + 4 && isAmount($0.text) }
+        let narrations = particulars.filter { $0.y < header.y - 5 && $0.y > total + 4 }
+        let dates = items(20..<72)
+        let deposits = items(386..<440).filter { isAmount($0.text) }
+        let withdrawals = items(440..<520).filter { isAmount($0.text) }
+        var next = 0
+        for anchor in balances {
+            // The amount is centred on its cell: the last line mirrors the first about it.
+            var lines: [String] = []
+            var half: CGFloat = 5
+            if next < narrations.count, narrations[next].y >= anchor.y - 3 {
+                half = max(5, narrations[next].y - anchor.y + 5)
+                while next < narrations.count, narrations[next].y > anchor.y - half + 1.5 {
+                    lines.append(narrations[next].text)
+                    next += 1
+                }
+            }
+            if lines == ["B/F"] { continue }
+            let debit = nearest(withdrawals, to: anchor.y, within: 4)
+            let credit = nearest(deposits, to: anchor.y, within: 4)
+            let (description, party) = iciciNarration(lines)
+            appendRow(&result, page: index, bounds: bounds, bank: .icici, top: anchor.y + half, bottom: anchor.y - half,
+                      day: nearest(dates, to: anchor.y, within: 7).flatMap(leadingDate),
+                      amount: signedAmount(withdrawal: debit.map { amount($0) } ?? 0,
+                                           deposit: credit.map { amount($0) } ?? 0),
+                      description: description, party: party)
+        }
+        return result
+    }
+
+    private static func selectionHeading(_ page: PDFPage, bounds: CGRect, bank: StatementBank) -> String {
+        guard bank == .bob else { return page.string ?? "" }
+        // Baroda lists its IFSC code late in the text stream, so read the area above the table.
+        let region = CGRect(x: bounds.minX, y: bounds.midY + 40, width: bounds.width, height: bounds.height / 2 - 40)
+        return page.selection(for: region)?.string ?? ""
+    }
+
+    /// Its brand is a logo, so the other banks' checks cannot find it near the start of the text.
+    private static func isBarodaStatement(_ page: PDFPage, bounds: CGRect) -> Bool {
+        let top = selectionHeading(page, bounds: bounds, bank: .bob).lowercased()
+        return ["account statement from", "customer name", "barb0"].allSatisfy { top.contains($0) }
+    }
+
+    /// Pages after the table that carry no transactions.
+    private static func isClosingPage(
+        _ page: PDFPage, text: String, bounds: CGRect, scale: CGFloat, bank: StatementBank
+    ) -> Bool {
+        let lower = text.lowercased()
+        switch bank {
+        case .sbi: return lower.contains("computer generated statement")
+        case .icici: return lower.contains("legends for transactions")
+        case .bob:
+            // Baroda's closing advice page is a picture, so it has to be recognized to be skipped.
+            guard lower.isEmpty, let scanned = try? recognizedLines(page, bounds: bounds, scale: scale) else {
+                return false
+            }
+            // Recognition does not keep the spacing reliably.
+            let words = scanned.map(\.text).joined().lowercased().filter(\.isLetter)
+            return words.contains("bobworld") && words.contains("unknownlinks")
+        default: return false
+        }
+    }
+
+    private static func headerPeriod(_ text: String, bank: StatementBank) -> (String, String)? {
+        let pattern: String
+        let style: String
+        switch bank {
+        case .bob:
+            pattern = #"Statement from\s+([0-9]{2}-[0-9]{2}-[0-9]{4}) to ([0-9]{2}-[0-9]{2}-[0-9]{4})"#
+            style = "dd-MM-yyyy"
+        case .canara:
+            pattern = #"From ([0-9]{2} [A-Za-z]{3} [0-9]{4}) To ([0-9]{2} [A-Za-z]{3} [0-9]{4})"#
+            style = "dd MMM yyyy"
+        case .icici:
+            pattern = #"for the period\s+([A-Za-z]+ [0-9]{1,2}, [0-9]{4})\s*-\s*([A-Za-z]+ [0-9]{1,2}, [0-9]{4})"#
+            style = "MMMM d, yyyy"
+        default: return nil
+        }
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              let first = Range(match.range(at: 1), in: text),
+              let last = Range(match.range(at: 2), in: text) else { return nil }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(secondsFromGMT: 0)
+        format.dateFormat = style
+        guard let start = format.date(from: String(text[first])),
+              let end = format.date(from: String(text[last])) else { return nil }
+        format.dateFormat = "yyyy-MM-dd"
+        return (format.string(from: start), format.string(from: end))
+    }
+
     private static func parseRows(
         _ lines: [Line], page: Int, bounds: CGRect, scale: CGFloat, bank: StatementBank,
         sourcePage: PDFPage? = nil
@@ -649,8 +963,8 @@ private enum Parser {
             case .indus:
                 rowLines = Array(table[start..<end].prefix { line.y - $0.y < 82 })
                 descriptionLines = rowLines.map { $0.column(120, 367) }.filter { !$0.isEmpty }
-            case .sbi:
-                // Parsed by parseSBIRows before reaching this function.
+            case .sbi, .bob, .canara, .icici:
+                // Read from PDF selections before reaching this function.
                 return result
             case .saras:
                 rowLines = Array(table[start..<end].prefix { line.y - $0.y < 76 })
@@ -1026,6 +1340,9 @@ private final class Vault {
         case .indus: columns = [("withdrawal", 528..<621), ("deposit", 621..<713)]
         case .axis: columns = [("debit", 318.5..<381.3), ("credit", 381.3..<444.1)]
         case .sbi: columns = [("debit", 377..<437.5), ("credit", 437.5..<508)]
+        case .bob: columns = [("debit", 363..<429), ("credit", 429..<495)]
+        case .canara: columns = [("debit", 463..<538), ("credit", 538..<612)]
+        case .icici: columns = [("debit", 440..<520), ("credit", 386..<440)]
         }
         let bottom = (rect[1] - bounds.minY) * scale
         let top = bottom + rect[3] * scale
