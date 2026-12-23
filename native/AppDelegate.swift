@@ -37,10 +37,10 @@ private struct Line {
 }
 
 private enum StatementBank: String, CaseIterable {
-    case saras, indus, axis, sbi, bob, canara, icici
+    case saras, indus, axis, sbi, bob, canara, icici, hdfc, rbl
 
     /// Layouts read from the PDF's own line selections rather than rebuilt glyphs.
-    var readsSelections: Bool { [.sbi, .bob, .canara, .icici].contains(self) }
+    var readsSelections: Bool { [.sbi, .bob, .canara, .icici, .hdfc, .rbl].contains(self) }
 
     var width: CGFloat {
         switch self {
@@ -48,6 +48,8 @@ private enum StatementBank: String, CaseIterable {
         case .indus: return 842
         case .axis, .sbi, .bob, .icici: return 595
         case .canara: return 709
+        case .hdfc: return 638
+        case .rbl: return 612
         }
     }
 
@@ -60,6 +62,8 @@ private enum StatementBank: String, CaseIterable {
         case .bob: return 49..<103
         case .canara: return 14..<96
         case .icici: return 20..<72
+        case .hdfc: return 28..<66
+        case .rbl: return 300..<390
         }
     }
 
@@ -72,6 +76,8 @@ private enum StatementBank: String, CaseIterable {
         case .bob: return 20..<576
         case .canara: return 14..<696
         case .icici: return 24..<588
+        case .hdfc: return 28..<632
+        case .rbl: return 10..<600
         }
     }
 
@@ -84,6 +90,8 @@ private enum StatementBank: String, CaseIterable {
         case .bob: return ["barb0", "bank of baroda", "bob world"]
         case .canara: return ["cnrb0", "canara bank"]
         case .icici: return ["icicibank.com"]
+        case .hdfc: return ["ifsc: hdfc0"]
+        case .rbl: return ["code: ratn0"]
         }
     }
 }
@@ -91,6 +99,8 @@ private enum StatementBank: String, CaseIterable {
 private struct RowResult {
     var rows: [[String: Any]] = []
     var issues: [[String: Any]] = []
+    /// Narration at the top of a page that finishes the previous page's last row.
+    var carried: [(text: String, indented: Bool)] = []
     var usedAmountOCR = false
 }
 
@@ -273,12 +283,12 @@ private enum Parser {
                 continue
             }
             let scale = bank.width / bounds.width
-            if index == 0 && bank != .bob && isBarodaStatement(page, bounds: bounds) { throw wrongBankError() }
+            if index == 0, let signed = signatureBank(page.string ?? ""), signed != bank { throw wrongBankError() }
             if bank.readsSelections {
                 // These exports report character positions out of step with their text, or
                 // wrap cells unevenly, so they are read through PDF selections.
                 let text = page.string ?? ""
-                if index == 0 && wrongBank([selectionHeading(page, bounds: bounds, bank: bank)], bank: bank) {
+                if index == 0 && wrongBank([text], bank: bank) {
                     throw wrongBankError()
                 }
                 let parsed: RowResult
@@ -286,7 +296,15 @@ private enum Parser {
                 case .bob: parsed = parseBoBRows(page, index: index, bounds: bounds)
                 case .canara: parsed = parseCanaraRows(page, index: index, bounds: bounds)
                 case .icici: parsed = parseICICIRows(page, index: index, bounds: bounds)
+                case .hdfc: parsed = parseHDFCRows(page, index: index, bounds: bounds)
+                case .rbl: parsed = parseRBLRows(page, index: index, bounds: bounds)
                 default: parsed = parseSBIRows(page, index: index, bounds: bounds, scale: scale)
+                }
+                if !parsed.carried.isEmpty, var last = rows.last, let started = last["description"] as? String {
+                    let description = hdfcNarration([(started, false)] + parsed.carried)
+                    last["description"] = description
+                    last["party"] = hdfcParty(description)
+                    rows[rows.count - 1] = last
                 }
                 rows.append(contentsOf: parsed.rows)
                 issues.append(contentsOf: parsed.issues)
@@ -371,7 +389,7 @@ private enum Parser {
                 guard dates.count == 2 else { continue }
                 format.dateFormat = "yyyy-MM-dd"
                 return (format.string(from: dates[0]), format.string(from: dates[1]))
-            case .sbi, .bob, .canara, .icici:
+            case .sbi, .bob, .canara, .icici, .hdfc, .rbl:
                 return nil
             case .saras:
                 guard text.lowercased().contains("date from"), text.lowercased().contains("date to"),
@@ -644,6 +662,7 @@ private enum Parser {
 
     private struct TextItem {
         let text: String
+        let x: CGFloat
         let y: CGFloat
     }
 
@@ -655,7 +674,8 @@ private enum Parser {
                             width: column.upperBound - column.lowerBound, height: bounds.height)
         return (page.selection(for: region)?.selectionsByLine() ?? []).compactMap { line in
             let text = (line.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return text.isEmpty ? nil : TextItem(text: text, y: centre(line.bounds(for: page)))
+            let box = line.bounds(for: page)
+            return text.isEmpty ? nil : TextItem(text: text, x: box.minX - bounds.minX, y: centre(box))
         }.sorted { $0.y > $1.y }
     }
 
@@ -864,17 +884,111 @@ private enum Parser {
         return result
     }
 
-    private static func selectionHeading(_ page: PDFPage, bounds: CGRect, bank: StatementBank) -> String {
-        guard bank == .bob else { return page.string ?? "" }
-        // Baroda lists its IFSC code late in the text stream, so read the area above the table.
-        let region = CGRect(x: bounds.minX, y: bounds.midY + 40, width: bounds.width, height: bounds.height / 2 - 40)
-        return page.selection(for: region)?.string ?? ""
+    // HDFC cuts long narrations at the cell edge, often inside a word.
+    static func hdfcNarration(_ lines: [(text: String, indented: Bool)]) -> String {
+        var text = ""
+        for line in lines {
+            text += (!text.isEmpty && (line.indented || text.hasSuffix(",")) ? " " : "") + line.text
+        }
+        return text
     }
 
-    /// Its brand is a logo, so the other banks' checks cannot find it near the start of the text.
-    private static func isBarodaStatement(_ page: PDFPage, bounds: CGRect) -> Bool {
-        let top = selectionHeading(page, bounds: bounds, bank: .bob).lowercased()
-        return ["account statement from", "customer name", "barb0"].allSatisfy { top.contains($0) }
+    static func hdfcParty(_ text: String) -> String {
+        let parts = fields(text, by: "-")
+        let code = parts.first?.uppercased() ?? ""
+        if code == "UPI", parts.count >= 3 { return parts.dropFirst().first { $0.contains("@") } ?? parts[1] }
+        if ["NEFT DR", "NEFT CR", "IMPS"].contains(code), parts.count >= 3 { return parts[2] }
+        if code == "REV", parts.count >= 4 { return parts[3] }
+        if code == "FT", parts.count >= 4 { return parts[3...].joined(separator: "-") }
+        if text.hasPrefix("ACH ") {
+            let name = text.replacingOccurrences(of: #"^ACH [CD]-\s*|-[0-9]+$"#, with: "", options: .regularExpression)
+            return name.isEmpty ? text : name
+        }
+        if text.hasPrefix("POS ") {
+            let name = text.replacingOccurrences(of: #"^POS [0-9X]+ |\s*PO ?S DEB(IT)?$"#, with: "",
+                                                 options: .regularExpression)
+            return name.isEmpty ? text : name
+        }
+        let slashed = fields(text, by: "/")
+        if slashed.count == 2, slashed[0].range(of: #"^[NP]HDF[0-9]+$"#, options: .regularExpression) != nil {
+            return slashed[1]
+        }
+        return text
+    }
+
+    private static func parseHDFCRows(_ page: PDFPage, index: Int, bounds: CGRect) -> RowResult {
+        var result = RowResult()
+        let dates = columnItems(page, bounds: bounds, StatementBank.hdfc.dateColumn)
+        let narrations = columnItems(page, bounds: bounds, 68..<272)
+        // Only the first page repeats the column titles; later pages start under the period line.
+        guard let header = narrations.first(where: { $0.text == "Narration" }) ??
+                columnItems(page, bounds: bounds, 28..<70).first(where: { $0.text.hasPrefix("From") }) else {
+            return result
+        }
+        // The summary below the last row ends the table; so does the page footer.
+        let end = narrations.first { $0.text.hasPrefix("STATEMENT SUMMARY") }?.y ?? bounds.minY + 58
+        let table = narrations.filter { $0.y < header.y - 8 && $0.y > end + 4 }
+        let anchors = dates.filter {
+            $0.y < header.y - 8 && $0.text.range(of: #"^[0-9]{2}/[0-9]{2}/[0-9]{2}$"#, options: .regularExpression) != nil
+        }
+        let withdrawals = columnItems(page, bounds: bounds, 405..<482).filter { isAmount($0.text) }
+        let deposits = columnItems(page, bounds: bounds, 482..<560).filter { isAmount($0.text) }
+        func piece(_ item: TextItem) -> (text: String, indented: Bool) { (item.text, item.x > 75) }
+        if let first = anchors.first {
+            result.carried = table.filter { $0.y > first.y + 4 }.map(piece)
+        }
+        for (number, anchor) in anchors.enumerated() {
+            let floor = number + 1 < anchors.count ? anchors[number + 1].y + 4 : end + 4
+            let lines = table.filter { $0.y <= anchor.y + 4 && $0.y > floor }
+            let description = hdfcNarration(lines.map(piece))
+            let debit = nearest(withdrawals, to: anchor.y, within: 4)
+            let credit = nearest(deposits, to: anchor.y, within: 4)
+            let parts = anchor.text.split(separator: "/")
+            appendRow(&result, page: index, bounds: bounds, bank: .hdfc, top: anchor.y + 8,
+                      bottom: (lines.last?.y ?? anchor.y) - 8,
+                      day: date("\(parts[0])/\(parts[1])/20\(parts[2])", yearFirst: false),
+                      amount: signedAmount(withdrawal: debit.map { amount($0) } ?? 0,
+                                           deposit: credit.map { amount($0) } ?? 0),
+                      description: description, party: hdfcParty(description))
+        }
+        return result
+    }
+
+    private static func parseRBLRows(_ page: PDFPage, index: Int, bounds: CGRect) -> RowResult {
+        var result = RowResult()
+        let dates = columnItems(page, bounds: bounds, StatementBank.rbl.dateColumn)
+        guard let header = dates.first(where: { $0.text == "Value Date" }) else { return result }
+        let narrations = columnItems(page, bounds: bounds, 0..<235)
+        let withdrawals = columnItems(page, bounds: bounds, 390..<495).filter { isAmount($0.text) }
+        let deposits = columnItems(page, bounds: bounds, 495..<600).filter { isAmount($0.text) }
+        for anchor in dates where anchor.y < header.y - 10 &&
+            anchor.text.range(of: #"^[0-9]{2}/[0-9]{2}/[0-9]{4}$"#, options: .regularExpression) != nil {
+            // The date is centred beside a two-line narration.
+            let description = narrations.filter { $0.y >= anchor.y - 8 && $0.y <= anchor.y + 14 }
+                .map(\.text).joined(separator: " ")
+            let debit = nearest(withdrawals, to: anchor.y, within: 8)
+            let credit = nearest(deposits, to: anchor.y, within: 8)
+            let parts = fields(description, by: "/")
+            appendRow(&result, page: index, bounds: bounds, bank: .rbl, top: anchor.y + 17, bottom: anchor.y - 15,
+                      day: date(anchor.text, yearFirst: false),
+                      amount: signedAmount(withdrawal: debit.map { amount($0) } ?? 0,
+                                           deposit: credit.map { amount($0) } ?? 0),
+                      description: description,
+                      party: parts.first == "UPI" && parts.count >= 4 ? parts[parts.count - 1] : description)
+        }
+        return result
+    }
+
+    /// Header fields that only one bank's export carries. Some of these sit too far into the
+    /// text, or behind a logo, for the other banks' heading checks to find them.
+    private static func signatureBank(_ text: String) -> StatementBank? {
+        let lower = text.lowercased()
+        let signatures: [(StatementBank, [String])] = [
+            (.bob, ["account statement from", "customer name", "barb0"]),
+            (.hdfc, ["account branch", "ifsc: hdfc0"]),
+            (.rbl, ["accountholder name", "code: ratn0"]),
+        ]
+        return signatures.first { $0.1.allSatisfy { lower.contains($0) } }?.0
     }
 
     /// Pages after the table that carry no transactions.
@@ -907,6 +1021,12 @@ private enum Parser {
         case .canara:
             pattern = #"From ([0-9]{2} [A-Za-z]{3} [0-9]{4}) To ([0-9]{2} [A-Za-z]{3} [0-9]{4})"#
             style = "dd MMM yyyy"
+        case .hdfc:
+            pattern = #"From\s*:\s*([0-9]{2}/[0-9]{2}/[0-9]{4})\s*To\s*:\s*([0-9]{2}/[0-9]{2}/[0-9]{4})"#
+            style = "dd/MM/yyyy"
+        case .rbl:
+            pattern = #"Period:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}) to ([0-9]{4}-[0-9]{2}-[0-9]{2})"#
+            style = "yyyy-MM-dd"
         case .icici:
             pattern = #"for the period\s+([A-Za-z]+ [0-9]{1,2}, [0-9]{4})\s*-\s*([A-Za-z]+ [0-9]{1,2}, [0-9]{4})"#
             style = "MMMM d, yyyy"
@@ -963,7 +1083,7 @@ private enum Parser {
             case .indus:
                 rowLines = Array(table[start..<end].prefix { line.y - $0.y < 82 })
                 descriptionLines = rowLines.map { $0.column(120, 367) }.filter { !$0.isEmpty }
-            case .sbi, .bob, .canara, .icici:
+            case .sbi, .bob, .canara, .icici, .hdfc, .rbl:
                 // Read from PDF selections before reaching this function.
                 return result
             case .saras:
@@ -1343,6 +1463,8 @@ private final class Vault {
         case .bob: columns = [("debit", 363..<429), ("credit", 429..<495)]
         case .canara: columns = [("debit", 463..<538), ("credit", 538..<612)]
         case .icici: columns = [("debit", 440..<520), ("credit", 386..<440)]
+        case .hdfc: columns = [("debit", 405..<482), ("credit", 482..<560)]
+        case .rbl: columns = [("debit", 390..<495), ("credit", 495..<600)]
         }
         let bottom = (rect[1] - bounds.minY) * scale
         let top = bottom + rect[3] * scale

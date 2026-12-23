@@ -216,21 +216,62 @@ class _BankSettingsState extends State<BankSettings> {
   );
 }
 
-class BankChoices extends StatelessWidget {
+class BankChoices extends StatefulWidget {
   const BankChoices({super.key, required this.selected, required this.onChanged});
 
   final Set<Bank> selected;
   final void Function(Bank, bool)? onChanged;
 
   @override
-  Widget build(BuildContext context) => Column(children: [
-    for (final bank in Bank.values)
+  State<BankChoices> createState() => _BankChoicesState();
+}
+
+class _BankChoicesState extends State<BankChoices> {
+  final search = TextEditingController();
+
+  @override
+  void dispose() {
+    search.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selected = widget.selected;
+    final onChanged = widget.onChanged;
+    final found = Bank.values.where((bank) => bank.matches(search.text)).toList();
+    return Column(children: [
+    Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: TextField(
+        controller: search,
+        onChanged: (_) => setState(() {}),
+        textInputAction: TextInputAction.search,
+        autocorrect: false,
+        decoration: InputDecoration(
+          hintText: 'Search bank',
+          prefixIcon: const Icon(Icons.search_rounded),
+          suffixIcon: search.text.isEmpty ? null : IconButton(
+            tooltip: 'Clear bank search',
+            onPressed: () => setState(search.clear),
+            icon: const Icon(Icons.close_rounded),
+          ),
+        ),
+      ),
+    ),
+    if (found.isEmpty)
+      Padding(
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        child: Text('No bank matches “${search.text.trim()}”.', textAlign: TextAlign.center,
+          style: TextStyle(color: context.colors.muted)),
+      ),
+    for (final bank in found)
       Padding(
         padding: const EdgeInsets.only(bottom: 8),
         child: SurfaceCard(
           child: CheckboxListTile(
             value: selected.contains(bank),
-            onChanged: onChanged == null ? null : (value) => onChanged!(bank, value ?? false),
+            onChanged: onChanged == null ? null : (value) => onChanged(bank, value ?? false),
             secondary: BankBadge(bank: bank),
             title: Text(bank.label, style: TextStyle(color: context.colors.ink, fontWeight: FontWeight.w800)),
             contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
@@ -248,6 +289,7 @@ class BankChoices extends StatelessWidget {
           textAlign: TextAlign.center, style: TextStyle(color: context.colors.muted)),
       ),
   ]);
+  }
 }
 
 class OnboardingArt extends StatelessWidget {

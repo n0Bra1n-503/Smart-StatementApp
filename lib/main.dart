@@ -22,12 +22,33 @@ enum Bank {
   canara('Canara', Icons.assured_workload_outlined,
     Color(0xff00687a), Color(0xffe0f4f7), Color(0xff6fd5e6), Color(0xff0f3338)),
   icici('ICICI', Icons.corporate_fare_rounded,
-    Color(0xff7a5900), Color(0xfffbf0d2), Color(0xffecc55c), Color(0xff342a0e));
+    Color(0xff7a5900), Color(0xfffbf0d2), Color(0xffecc55c), Color(0xff342a0e)),
+  hdfc('HDFC', Icons.apartment_rounded,
+    Color(0xff1f4fa3), Color(0xffe6eefb), Color(0xff9dbcf7), Color(0xff172a4a)),
+  rbl('RBL', Icons.account_tree_outlined,
+    Color(0xffa3243b), Color(0xfffbe7ea), Color(0xfff59aaa), Color(0xff3d1b22));
 
   const Bank(this.label, this.icon, this._color, this._tint, this._darkColor, this._darkTint);
   final String label;
   final IconData icon;
   final Color _color, _tint, _darkColor, _darkTint;
+
+  /// Whether a search typed by the user means this bank.
+  bool matches(String query) {
+    final words = query.trim().toLowerCase();
+    final fullName = switch (this) {
+      saras => 'saraswat co-operative bank',
+      indus => 'indusind bank',
+      axis => 'axis bank',
+      sbi => 'state bank of india',
+      bob => 'bank of baroda bob',
+      canara => 'canara bank',
+      icici => 'icici bank',
+      hdfc => 'hdfc bank',
+      rbl => 'rbl bank ratnakar',
+    };
+    return label.toLowerCase().contains(words) || fullName.contains(words);
+  }
 
   Color color(BuildContext context) =>
       Theme.of(context).brightness == Brightness.dark ? _darkColor : _color;
