@@ -14,7 +14,9 @@ enum Bank {
   indus('IndusInd', Icons.account_balance_wallet_outlined,
     Color(0xff8c3b2e), Color(0xfff8e9e4), Color(0xfff0a493), Color(0xff38231e)),
   axis('Axis Bank', Icons.account_balance_rounded,
-    Color(0xff84245a), Color(0xfff8e8f1), Color(0xffec9cc6), Color(0xff38202f));
+    Color(0xff84245a), Color(0xfff8e8f1), Color(0xffec9cc6), Color(0xff38202f)),
+  sbi('SBI', Icons.savings_outlined,
+    Color(0xff5b3fa8), Color(0xffefeafa), Color(0xffc4adf5), Color(0xff2b2247));
 
   const Bank(this.label, this.icon, this._color, this._tint, this._darkColor, this._darkTint);
   final String label;
@@ -584,7 +586,7 @@ class _RegisterState extends State<Register> {
         ])),
         Padding(
           padding: EdgeInsets.fromLTRB(4, 8, 4, 0),
-          child: Text('Select a PDF saved under On My iPhone in Files.',
+          child: Text('Choose a PDF from Recents or Browse in Files.',
             style: TextStyle(color: context.colors.muted, fontSize: 12)),
         ),
         if (busy) const ImportProgress(label: 'Opening or processing statement…'),

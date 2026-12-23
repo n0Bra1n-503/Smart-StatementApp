@@ -37,13 +37,13 @@ private struct Line {
 }
 
 private enum StatementBank: String, CaseIterable {
-    case saras, indus, axis
+    case saras, indus, axis, sbi
 
     var width: CGFloat {
         switch self {
         case .saras: return 782
         case .indus: return 842
-        case .axis: return 595
+        case .axis, .sbi: return 595
         }
     }
 
@@ -52,6 +52,7 @@ private enum StatementBank: String, CaseIterable {
         case .saras: return 0..<124
         case .indus: return 0..<120
         case .axis: return 35..<83
+        case .sbi: return 15..<85.5
         }
     }
 
@@ -60,6 +61,7 @@ private enum StatementBank: String, CaseIterable {
         case .saras: return 10..<530
         case .indus: return 36..<713
         case .axis: return 36..<444
+        case .sbi: return 15..<588
         }
     }
 
@@ -68,6 +70,7 @@ private enum StatementBank: String, CaseIterable {
         case .saras: return ["saraswat bank", "saraswat co-operative bank"]
         case .indus: return ["indusind bank"]
         case .axis: return ["statement of axis account"]
+        case .sbi: return ["state bank of india"]
         }
     }
 }
@@ -257,6 +260,20 @@ private enum Parser {
                 continue
             }
             let scale = bank.width / bounds.width
+            if bank == .sbi {
+                // SBI's export reports character positions out of step with its text, so
+                // this layout is read one table cell at a time through PDF selections.
+                let text = page.string ?? ""
+                if index == 0 && wrongBank([text], bank: bank) { throw wrongBankError() }
+                let parsed = parseSBIRows(page, index: index, bounds: bounds, scale: scale)
+                rows.append(contentsOf: parsed.rows)
+                issues.append(contentsOf: parsed.issues)
+                if parsed.rows.isEmpty && parsed.issues.isEmpty &&
+                    !text.lowercased().contains("computer generated statement") {
+                    issues.append(pageIssue(index))
+                }
+                continue
+            }
             var pageLines = lines(page, bounds: bounds, scale: scale)
             if index == 0 && wrongBank(pageLines, bank: bank) { throw wrongBankError() }
             var parsed = parseRows(pageLines, page: index, bounds: bounds, scale: scale, bank: bank,
@@ -326,6 +343,8 @@ private enum Parser {
                 guard dates.count == 2 else { continue }
                 format.dateFormat = "yyyy-MM-dd"
                 return (format.string(from: dates[0]), format.string(from: dates[1]))
+            case .sbi:
+                return nil
             case .saras:
                 guard text.lowercased().contains("date from"), text.lowercased().contains("date to"),
                       let start = date(line.column(200, 315), yearFirst: false),
@@ -343,7 +362,12 @@ private enum Parser {
     private static func wrongBank(_ lines: [Line], bank: StatementBank) -> Bool {
         let column = bank.dateColumn
         let heading = lines.prefix { date($0.column(column.lowerBound, column.upperBound), yearFirst: true) == nil }
-        let text = heading.prefix(25).map(\.text).joined(separator: " ").lowercased()
+        return wrongBank(heading.prefix(25).map(\.text), bank: bank)
+    }
+
+    private static func wrongBank(_ heading: [String], bank: StatementBank) -> Bool {
+        // Only the top of the page: narrations further down can name other banks.
+        let text = String(heading.joined(separator: " ").lowercased().prefix(600))
         let recognized = StatementBank.allCases.filter { candidate in
             candidate.brandMarkers.contains { text.contains($0) }
         }
@@ -493,6 +517,101 @@ private enum Parser {
         return repaired.sorted { $0.y > $1.y }
     }
 
+    /// SBI dates are written as dd-mm-yy.
+    static func sbiDate(_ text: String) -> String? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "-")
+        guard parts.count == 3, parts[2].count == 2 else { return nil }
+        return date("\(parts[0])-\(parts[1])-20\(parts[2])", yearFirst: false)
+    }
+
+    private static func sbiAmount(_ text: String, suffix: String) -> Int? {
+        let value = text.replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+        if value.isEmpty || value == "-" { return 0 }
+        guard value.hasSuffix(suffix) else { return nil }
+        return amount(String(value.dropLast(suffix.count)))
+    }
+
+    static func sbiNarration(_ lines: [String]) -> (String, String) {
+        var text = ""
+        for piece in lines {
+            guard let last = text.last, let first = piece.first else { text += piece; continue }
+            let delimiters = "/*-,"
+            let fragment = text.split(whereSeparator: { "/*".contains($0) }).last.map(String.init) ?? text
+            let next = piece.split(whereSeparator: { "/*".contains($0) }).first.map(String.init) ?? piece
+            var joins = delimiters.contains(last) || delimiters.contains(first) ||
+                (last.isNumber && first.isNumber)
+            if text.uppercased().hasPrefix("UPI/") && text.filter({ $0 == "/" }).count == 3 {
+                // UPI payee names are cut to eight characters, which shows where a wrap
+                // split a word and where it fell on a space.
+                joins = joins || fragment.count + 1 + next.count > 8 ||
+                    (next.count == 1 && fragment == fragment.uppercased())
+            } else {
+                joins = joins || fragment.count == 1
+            }
+            text += (joins ? "" : " ") + piece
+        }
+        var party = text
+        let slashed = text.split(separator: "/", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        let starred = text.split(separator: "*").map { $0.trimmingCharacters(in: .whitespaces) }
+        if slashed.first?.uppercased() == "UPI", slashed.count >= 4 {
+            party = slashed[3]
+        } else if ["NEFT", "RTGS"].contains(starred.first?.uppercased() ?? ""), starred.count >= 4 {
+            party = starred[3]
+        } else {
+            let name = text.replacingOccurrences(of: #"^ACH(?:Cr|Dr) [A-Z]{4}[0-9]+\s*"#, with: "",
+                                                 options: .regularExpression)
+            if !name.isEmpty { party = name }
+        }
+        return (text, party.isEmpty ? "Unknown party" : party)
+    }
+
+    private static func parseSBIRows(_ page: PDFPage, index: Int, bounds: CGRect, scale: CGFloat) -> RowResult {
+        var result = RowResult()
+        let dateRegion = cellRegion(StatementBank.sbi.dateColumn, row: bounds, bounds: bounds, scale: scale)
+        let anchors: [(day: String?, y: CGFloat)] = (page.selection(for: dateRegion)?.selectionsByLine() ?? [])
+            .compactMap { line in
+                let text = (line.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard text.range(of: #"^[0-9]{2}-[0-9]{2}-[0-9]{2}$"#, options: .regularExpression) != nil else {
+                    return nil
+                }
+                return (sbiDate(text), line.bounds(for: page).midY)
+            }
+            .sorted { $0.y > $1.y }
+        for (number, anchor) in anchors.enumerated() {
+            // Cells are centred on the date. Stop halfway to the neighbouring rows.
+            var half = 15 / scale
+            if number > 0 { half = min(half, (anchors[number - 1].y - anchor.y) / 2) }
+            if number + 1 < anchors.count { half = min(half, (anchor.y - anchors[number + 1].y) / 2) }
+            let row = CGRect(x: 0, y: anchor.y - half, width: 0, height: half * 2)
+            func cell(_ column: Range<CGFloat>) -> String {
+                let region = cellRegion(column, row: row, bounds: bounds, scale: scale).insetBy(dx: 1, dy: 0.5)
+                return (page.selection(for: region)?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let descriptionLines = cell(155.5..<306.5).components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let amountValue = signedAmount(withdrawal: sbiAmount(cell(377..<437.5), suffix: "DR"),
+                                           deposit: sbiAmount(cell(437.5..<508), suffix: "CR"))
+            let columns = StatementBank.sbi.cropColumn
+            let crop = [bounds.minX + columns.lowerBound / scale, row.minY,
+                        (columns.upperBound - columns.lowerBound) / scale, row.height]
+            guard let day = anchor.day, let amountValue, !descriptionLines.isEmpty else {
+                var reasons: [String] = []
+                if anchor.day == nil { reasons.append("The transaction date is missing or invalid.") }
+                if amountValue == nil { reasons.append("The debit or credit amount could not be read.") }
+                if descriptionLines.isEmpty { reasons.append("No transaction description was found.") }
+                var issue: [String: Any] = ["page": index, "crop": crop, "reason": reasons.joined(separator: " ")]
+                issue["day"] = anchor.day
+                result.issues.append(issue)
+                continue
+            }
+            let (description, party) = sbiNarration(descriptionLines)
+            result.rows.append(["day": day, "amount": amountValue, "party": party, "description": description,
+                                "page": index, "crop": crop])
+        }
+        return result
+    }
+
     private static func parseRows(
         _ lines: [Line], page: Int, bounds: CGRect, scale: CGFloat, bank: StatementBank,
         sourcePage: PDFPage? = nil
@@ -530,6 +649,9 @@ private enum Parser {
             case .indus:
                 rowLines = Array(table[start..<end].prefix { line.y - $0.y < 82 })
                 descriptionLines = rowLines.map { $0.column(120, 367) }.filter { !$0.isEmpty }
+            case .sbi:
+                // Parsed by parseSBIRows before reaching this function.
+                return result
             case .saras:
                 rowLines = Array(table[start..<end].prefix { line.y - $0.y < 76 })
                 amountValue = amount(line.column(sarasAmountColumn.lowerBound, sarasAmountColumn.upperBound))
@@ -728,42 +850,16 @@ private final class Vault {
         return try directory().appendingPathComponent(id, isDirectory: true)
     }
 
-    private func readLocalPDF(_ source: URL) throws -> Data {
-        let scoped = source.startAccessingSecurityScopedResource()
-        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-
-        // Check the location before coordination so a cloud selection never
-        // triggers a provider download from this app.
-        try requireLocalLocation(source)
-        var coordinationError: NSError?
-        var read: Result<Data, Error>?
-        NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { url in
-            read = Result {
-                try self.requireLocalLocation(url)
-                let info = try url.resourceValues(forKeys: [
-                    .isRegularFileKey, .isSymbolicLinkKey, .isUbiquitousItemKey, .fileSizeKey,
-                ])
-                guard info.isRegularFile == true, info.isSymbolicLink != true, info.isUbiquitousItem != true else {
-                    throw StatementFailure("Choose a PDF saved under On My iPhone in Files.")
-                }
-                let size = info.fileSize ?? 0
-                guard size > 0 && size <= 30 * 1024 * 1024 else {
-                    throw StatementFailure("Choose a PDF up to 30 MB.")
-                }
-                return try Data(contentsOf: url)
-            }
+    private func readPickedPDF(_ source: URL) throws -> Data {
+        let info = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard source.isFileURL, info.isRegularFile == true, info.isSymbolicLink != true else {
+            throw StatementFailure("The selected PDF could not be opened.")
         }
-        if let coordinationError { throw coordinationError }
-        guard let read else { throw StatementFailure("The selected PDF could not be opened.") }
-        return try read.get()
-    }
-
-    private func requireLocalLocation(_ url: URL) throws {
-        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
-        let localContainer = #"/Containers/(Data/Application/[A-Fa-f0-9-]+/Documents|Shared/AppGroup/[A-Fa-f0-9-]+/File Provider Storage)/"#
-        guard url.isFileURL, path.range(of: localContainer, options: .regularExpression) != nil else {
-            throw StatementFailure("Choose a PDF under On My iPhone in Files to import offline.")
+        let size = info.fileSize ?? 0
+        guard size > 0 && size <= 30 * 1024 * 1024 else {
+            throw StatementFailure("Choose a PDF up to 30 MB.")
         }
+        return try Data(contentsOf: source)
     }
 
     func add(_ source: URL, bank: String) throws -> [String: Any] {
@@ -781,7 +877,7 @@ private final class Vault {
     }
 
     private func importStatement(_ source: URL, bank: String) throws -> [String: Any] {
-        let bytes = try readLocalPDF(source)
+        let bytes = try readPickedPDF(source)
         let id = SHA256.hash(data: bytes).map { String(format: "%02x", Int($0)) }.joined()
         let target = try find(id)
         guard !fm.fileExists(atPath: target.path) else { throw StatementFailure("This PDF is already in your register.") }
@@ -929,6 +1025,7 @@ private final class Vault {
         case .saras: columns = [("amount", Parser.sarasAmountColumn)]
         case .indus: columns = [("withdrawal", 528..<621), ("deposit", 621..<713)]
         case .axis: columns = [("debit", 318.5..<381.3), ("credit", 381.3..<444.1)]
+        case .sbi: columns = [("debit", 377..<437.5), ("credit", 437.5..<508)]
         }
         let bottom = (rect[1] - bounds.minY) * scale
         let top = bottom + rect[3] * scale
@@ -1049,7 +1146,7 @@ private final class Vault {
         }
         var presenter = root
         while let presented = presenter.presentedViewController { presenter = presented }
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.pdf], asCopy: false)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.pdf], asCopy: true)
         picker.modalPresentationStyle = .fullScreen
         picker.allowsMultipleSelection = false
         picker.delegate = self
@@ -1067,6 +1164,7 @@ private final class Vault {
             return
         }
         queue.async {
+            defer { try? self.vault.fm.removeItem(at: url) }
             do {
                 let statement = try self.vault.add(url, bank: bank)
                 DispatchQueue.main.async { self.finishImport(statement) }

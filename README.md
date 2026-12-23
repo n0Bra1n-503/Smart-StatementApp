@@ -1,6 +1,6 @@
 # Smart Statement
 
-An offline Flutter register for iPhone. Import Saraswat, IndusInd, and Axis Bank statement PDFs, review their transactions together by date, and filter or print the current view.
+An offline Flutter register for iPhone. Import Saraswat, IndusInd, Axis Bank, and State Bank of India statement PDFs, review their transactions together by date, and filter or print the current view.
 
 ## Build on a Mac
 
@@ -21,17 +21,19 @@ The welcome screens explain PDF extraction and OCR limitations. Choose one or mo
 
 ## Import and review
 
-1. In the app, tap **Add Saraswat**, **Add IndusInd**, or **Add Axis Bank** to open the iOS Files picker.
-2. Under **Browse → On My iPhone**, select the PDF from its existing folder. You can add more than one statement per bank.
+1. In the app, tap **Add Saraswat**, **Add IndusInd**, **Add Axis Bank**, or **Add SBI** to open the iOS Files picker.
+2. Select the PDF from **Recents** or any available location under **Browse** in Files. You can add more than one statement per bank.
 3. The register groups results by transaction date, newest first. The import cards show each statement's declared date range when available, otherwise the dates covered by the extracted transactions.
 4. Search for a party or use **Filters** to select an exact party, bank, date range, amount range, or credit/debit. Tap a transaction to zoom into its original PDF row.
 5. **Print** uses the current filtered or unfiltered view. Confirming and selecting a printer sends the report to that printer.
 
 The supplied Saraswat and IndusInd samples contain 19 and 17 transaction rows respectively. For a device smoke test, import both and check for 36 combined rows. Search for TANNU ENTERPRISES and BHALLA CATERING SERVICES, open each result's source crop, and try several filters before printing. The supplied Axis export contains 44 dated transaction rows, followed by reference material. In Axis, search for PAYTM PAYMENTS SERVICES LIM.
 
+SBI statements are read cell by cell from the PDF text layer. Scanned SBI pages are flagged for review; they are not run through text recognition.
+
 ## Local data
 
-The app uses Apple's PDFKit and stores PDFs and extracted rows in its private Application Support directory. The vault and the app's own Files folder are excluded from backups. When importing, the app reads the selected local PDF and leaves the source file in place. Choose a PDF under **On My iPhone** to avoid using a cloud location. Import and review do not require internet access, and there are no runtime network dependencies. For an offline check, use airplane mode after installing the app and before selecting local PDFs.
+The app uses Apple's PDFKit and stores PDFs and extracted rows in its private Application Support directory. The vault and the app's own Files folder are excluded from backups. The Files picker provides a copy for import and leaves the original PDF in place. A cloud provider may need an internet connection to make its file available. Smart Statement processes the copy on-device, and importing locally stored PDFs and reviewing saved statements work offline. For an offline check, use airplane mode after installing the app and before selecting local PDFs.
 
 The same PDF cannot be imported twice. Different exports with overlapping transactions can show repeated entries. Remove a statement from the register using the trash button. The original PDF remains in its existing Files folder.
 
