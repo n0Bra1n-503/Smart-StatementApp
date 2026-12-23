@@ -281,12 +281,34 @@ class _RegisterState extends State<Register> {
     ));
   }
 
+  /// Picks a PDF and imports it, asking for its password when it has one.
+  Future<Map<Object?, Object?>?> pickStatement(Bank bank) async {
+    var method = 'pickAndAdd';
+    var arguments = <String, String>{'bank': bank.name};
+    while (true) {
+      try {
+        return await local.invokeMapMethod<Object?, Object?>(method, arguments);
+      } on PlatformException catch (error) {
+        if (error.code != 'password' && error.code != 'wrongPassword') rethrow;
+        final password = !mounted ? null : await showDialog<String>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => PasswordDialog(wrong: error.code == 'wrongPassword'),
+        );
+        if (password == null) {
+          await local.invokeMethod<void>('cancelUnlock');
+          return null;
+        }
+        method = 'unlockAndAdd';
+        arguments = {'password': password};
+      }
+    }
+  }
+
   Future<void> add(Bank bank) async {
     setState(() => busy = true);
     try {
-      final data = await local.invokeMapMethod<Object?, Object?>(
-        'pickAndAdd', {'bank': bank.name},
-      );
+      final data = await pickStatement(bank);
       if (data == null || !mounted) return;
       final statement = Statement(data);
       HapticFeedback.mediumImpact();

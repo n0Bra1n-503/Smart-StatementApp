@@ -10,6 +10,11 @@ private struct StatementFailure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+/// The PDF is locked and either no password or the wrong one was supplied.
+private struct PasswordNeeded: Error {
+    let wrong: Bool
+}
+
 private struct Glyph {
     let text: String
     let box: CGRect
@@ -1284,7 +1289,7 @@ private final class Vault {
         return try directory().appendingPathComponent(id, isDirectory: true)
     }
 
-    private func readPickedPDF(_ source: URL) throws -> Data {
+    func readPickedPDF(_ source: URL) throws -> Data {
         let info = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         guard source.isFileURL, info.isRegularFile == true, info.isSymbolicLink != true else {
             throw StatementFailure("The selected PDF could not be opened.")
@@ -1296,11 +1301,13 @@ private final class Vault {
         return try Data(contentsOf: source)
     }
 
-    func add(_ source: URL, bank: String) throws -> [String: Any] {
+    func add(_ bytes: Data, name: String, bank: String, password: String?) throws -> [String: Any] {
         do {
-            let result = try importStatement(source, bank: bank)
+            let result = try importStatement(bytes, name: name, bank: bank, password: password)
             lastImportError = nil
             return result
+        } catch let locked as PasswordNeeded {
+            throw locked
         } catch {
             let reportable = error as NSError
             lastImportError = ["bank": bank, "operation": "import", "errorDomain": reportable.domain,
@@ -1310,25 +1317,41 @@ private final class Vault {
         }
     }
 
-    private func importStatement(_ source: URL, bank: String) throws -> [String: Any] {
-        let bytes = try readPickedPDF(source)
+    /// Returns the document to read and the bytes to keep. A locked PDF is kept as an unlocked
+    /// copy, so that its rows can be shown later without saving the password anywhere.
+    private func openPDF(_ bytes: Data, password: String?) throws -> (PDFDocument, Data) {
+        let unreadable = StatementFailure("Choose a readable PDF.")
+        guard let document = PDFDocument(data: bytes) else { throw unreadable }
+        guard document.isLocked else { return (document, bytes) }
+        guard let password else { throw PasswordNeeded(wrong: false) }
+        guard document.unlock(withPassword: password) else { throw PasswordNeeded(wrong: true) }
+        // Saving the unlocked document itself would encrypt it again; copying its pages does not.
+        let copy = PDFDocument()
+        for index in 0..<document.pageCount {
+            guard let page = document.page(at: index)?.copy() as? PDFPage else { throw unreadable }
+            copy.insert(page, at: index)
+        }
+        guard let data = copy.dataRepresentation(), let opened = PDFDocument(data: data),
+              !opened.isLocked, opened.pageCount == document.pageCount else { throw unreadable }
+        return (opened, data)
+    }
+
+    private func importStatement(_ bytes: Data, name: String, bank: String, password: String?) throws -> [String: Any] {
         let id = SHA256.hash(data: bytes).map { String(format: "%02x", Int($0)) }.joined()
         let target = try find(id)
         guard !fm.fileExists(atPath: target.path) else { throw StatementFailure("This PDF is already in your register.") }
-        guard let document = PDFDocument(data: bytes), !document.isLocked else {
-            throw StatementFailure("Choose a readable PDF without password protection.")
-        }
+        let (document, stored) = try openPDF(bytes, password: password)
         var record = try Parser.parse(document, bank: bank)
         record["diagnosticsParserRevision"] = 3
         record["id"] = id
         record["bank"] = bank
-        record["filename"] = source.lastPathComponent
+        record["filename"] = name
         let stage = try directory().appendingPathComponent(".import-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: stage, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: stage) }
         let pdf = stage.appendingPathComponent("source.pdf")
         let json = stage.appendingPathComponent("statement.json")
-        try bytes.write(to: pdf, options: [.atomic, .completeFileProtection])
+        try stored.write(to: pdf, options: [.atomic, .completeFileProtection])
         try JSONSerialization.data(withJSONObject: record).write(to: json, options: [.atomic, .completeFileProtection])
         try fm.moveItem(at: stage, to: target)
         return record
@@ -1525,6 +1548,8 @@ private final class Vault {
     private let vault = Vault()
     private var channel: FlutterMethodChannel?
     private var pendingImport: (bank: String, reply: FlutterResult)?
+    /// A picked PDF waiting for its password. Held in memory only, and only used on `queue`.
+    private var lockedImport: (bytes: Data, name: String, bank: String)?
 
     func didInitializeImplicitFlutterEngine(_ bridge: FlutterImplicitEngineBridge) {
         GeneratedPluginRegistrant.register(with: bridge.pluginRegistry)
@@ -1541,11 +1566,18 @@ private final class Vault {
                 self.pickPDF(bank: args["bank"] as? String, reply: result)
                 return
             }
+            if call.method == "unlockAndAdd" {
+                self.unlock(password: args["password"] as? String ?? "", reply: result)
+                return
+            }
             self.queue.async {
                 do {
                     let value: Any?
                     switch call.method {
                     case "list": value = try self.vault.list()
+                    case "cancelUnlock":
+                        self.lockedImport = nil
+                        value = nil
                     case "enabledBanks": value = try self.vault.enabledBanks()
                     case "saveEnabledBanks":
                         try self.vault.saveEnabledBanks(call.arguments as? [String] ?? [])
@@ -1605,13 +1637,49 @@ private final class Vault {
         queue.async {
             defer { try? self.vault.fm.removeItem(at: url) }
             do {
-                let statement = try self.vault.add(url, bank: bank)
-                DispatchQueue.main.async { self.finishImport(statement) }
+                let bytes = try self.vault.readPickedPDF(url)
+                self.importPDF(bytes, name: url.lastPathComponent, bank: bank, password: nil)
             } catch {
-                DispatchQueue.main.async {
-                    self.finishImport(FlutterError(code: "import", message: error.localizedDescription, details: nil))
-                }
+                self.failImport(error)
             }
+        }
+    }
+
+    private func unlock(password: String, reply: @escaping FlutterResult) {
+        guard pendingImport == nil else {
+            reply(FlutterError(code: "picker", message: "Another import is in progress.", details: nil))
+            return
+        }
+        pendingImport = ("", reply)
+        queue.async {
+            guard let locked = self.lockedImport else {
+                self.failImport(StatementFailure("Choose the PDF again."))
+                return
+            }
+            self.importPDF(locked.bytes, name: locked.name, bank: locked.bank, password: password)
+        }
+    }
+
+    private func importPDF(_ bytes: Data, name: String, bank: String, password: String?) {
+        do {
+            let statement = try vault.add(bytes, name: name, bank: bank, password: password)
+            lockedImport = nil
+            DispatchQueue.main.async { self.finishImport(statement) }
+        } catch let needed as PasswordNeeded {
+            lockedImport = (bytes, name, bank)
+            DispatchQueue.main.async {
+                self.finishImport(FlutterError(code: needed.wrong ? "wrongPassword" : "password",
+                                               message: "This PDF is password protected.", details: nil))
+            }
+        } catch {
+            lockedImport = nil
+            failImport(error)
+        }
+    }
+
+    private func failImport(_ error: Error) {
+        DispatchQueue.main.async {
+            self.finishImport(FlutterError(code: "import", message: error.localizedDescription, details: nil))
         }
     }
 

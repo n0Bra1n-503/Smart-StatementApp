@@ -370,3 +370,63 @@ class StatementCard extends StatelessWidget {
     ));
   }
 }
+
+class PasswordDialog extends StatefulWidget {
+  const PasswordDialog({super.key, required this.wrong});
+
+  /// Whether the last password entered did not open the PDF.
+  final bool wrong;
+
+  @override
+  State<PasswordDialog> createState() => _PasswordDialogState();
+}
+
+class _PasswordDialogState extends State<PasswordDialog> {
+  final password = TextEditingController();
+  var hidden = true;
+
+  @override
+  void dispose() {
+    password.dispose();
+    super.dispose();
+  }
+
+  void open() {
+    if (password.text.isNotEmpty) Navigator.pop(context, password.text);
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Password-protected PDF'),
+    scrollable: true,
+    content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const Text('Enter the password your bank set for this statement. The password is not saved. '
+          'An unlocked copy of the PDF is kept privately in the app.'),
+      const SizedBox(height: 16),
+      TextField(
+        controller: password,
+        autofocus: true,
+        obscureText: hidden,
+        autocorrect: false,
+        enableSuggestions: false,
+        textInputAction: TextInputAction.done,
+        onChanged: (_) => setState(() {}),
+        onSubmitted: (_) => open(),
+        decoration: InputDecoration(
+          hintText: 'PDF password',
+          errorText: widget.wrong ? 'That password did not open the PDF.' : null,
+          errorMaxLines: 2,
+          suffixIcon: IconButton(
+            tooltip: hidden ? 'Show password' : 'Hide password',
+            onPressed: () => setState(() => hidden = !hidden),
+            icon: Icon(hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+          ),
+        ),
+      ),
+    ]),
+    actions: [
+      TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+      FilledButton(onPressed: password.text.isEmpty ? null : open, child: const Text('Open')),
+    ],
+  );
+}

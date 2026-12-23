@@ -2,6 +2,8 @@
 
 An offline Flutter register for iPhone. Import Saraswat, IndusInd, Axis Bank, State Bank of India, Bank of Baroda, Canara Bank, ICICI Bank, HDFC Bank, and RBL Bank statement PDFs, review their transactions together by date, and filter or print the current view.
 
+Locked PDFs can be imported: the app asks for the password, does not save it, and keeps an unlocked copy of the PDF in its private storage.
+
 ## Build on a Mac
 
 Requires macOS with Xcode and Flutter stable 3.41 or later. Run these from the project folder.
